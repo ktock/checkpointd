@@ -38,6 +38,9 @@ type EventLog interface {
 	// EventsBySessionID returns all events for session.
 	EventsBySessionID(ctx context.Context, sessionID string) ([]*proto.StepEvent, error)
 
+	// LastSessionStep returns the step of session's last event, which counts every event of the session in order, or 0 before it has any.
+	LastSessionStep(ctx context.Context, sessionID string) (int64, error)
+
 	// Close releases the underlying resources and closes the log.
 	Close() error
 }

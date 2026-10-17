@@ -19,6 +19,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"iter"
@@ -53,6 +54,9 @@ func main() {
 // chat-completions request and to render the user-facing conversation log.
 var history []turn
 
+// errTurnCanceled reports that checkpointd answered the reviewer call with the task's cancellation.
+var errTurnCanceled = errors.New("task canceled")
+
 func chatAgent(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
 		in := text(execCtx.Message)
@@ -65,6 +69,11 @@ func chatAgent(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a
 		}
 
 		reviewerAnswer, err := askReviewer(ctx, execCtx, in, myAnswer)
+		if errors.Is(err, errTurnCanceled) {
+			// A failed turn would be retried, so the cancellation is reported as a task state.
+			yield(&a2a.Task{Status: a2a.TaskStatus{State: a2a.TaskStateCanceled}}, nil)
+			return
+		}
 		if err != nil {
 			yield(nil, err)
 			return
@@ -136,6 +145,9 @@ func askReviewer(ctx context.Context, execCtx *a2asrv.ExecutorContext, in, myAns
 		return "", fmt.Errorf("SendMessage to %s: %w", *reviewerAgentID, err)
 	}
 	task, ok := res.(*a2a.Task)
+	if ok && task.Status.State == a2a.TaskStateCanceled {
+		return "", errTurnCanceled
+	}
 	if !ok || task.Status.Message == nil || len(task.Status.Message.Parts) == 0 {
 		return "", fmt.Errorf("%s returned an unexpected reply shape: %T", *reviewerAgentID, res)
 	}

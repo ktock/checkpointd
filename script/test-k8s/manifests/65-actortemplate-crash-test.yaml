@@ -36,9 +36,9 @@ containers:
       - --crash-before-call
       - "2"
       - --testserver-addr
-      - testserver.${NS}.svc:8080
+      - testserver.${NS}.svc.cluster.local:8080
       - --checkpointd-addr
-      - checkpointd-server.${NS}.svc:80
+      - checkpointd-server.${NS}.svc.cluster.local:80
     env:
       - name: CHECKPOINTD_AGENT
         value: "true"
@@ -53,10 +53,12 @@ containers:
       - name: CHECKPOINTD_EGRESS_POLICY
         value: |
           rules:
-            - hostnames:
-                patterns: ["testserver.${NS}.svc"]
-            - hostnames:
-                patterns: ["checkpointd-server.${NS}.svc"]
+            - http:
+                hostnames: ["testserver.${NS}.svc.cluster.local"]
+                ports: {numbers: [8080]}
+            - http:
+                hostnames: ["checkpointd-server.${NS}.svc.cluster.local"]
+                ports: {numbers: [80]}
 # Makes the agent resilient against occasional routing failures or bugs by letting its harness reject a turn addressed to a different actor.
 volumes:
   - name: system-info
@@ -66,13 +68,13 @@ volumes:
             items:
               - field: ACTOR_METADATA_FIELD_NAME
                 path: actor-name
+# Substrate sizes each actor's sandbox by these limits, which every ActorTemplate must set.
+resources:
+  limits:
+    cpuMillicores: 1000
+    memoryBytes: 536870912
 snapshotConfig:
-  onPause: SNAPSHOT_CONTENT_SCOPE_FULL
-  onCommit: SNAPSHOT_CONTENT_SCOPE_FULL
-  storageLocation: "gs://ate-snapshots/${NS}/crash-test-external/"
-sandboxConfig:
-  sandboxClass: SANDBOX_CLASS_GVISOR
-  configName: gvisor-default
+  preferredFidelity: SNAPSHOT_FIDELITY_MEMORY
 ---
 metadata:
   atespace: ${ATESPACE}
@@ -97,10 +99,10 @@ containers:
       - --crash-before-call
       - "2"
       - --testserver-addr
-      - testserver.${NS}.svc:8080
+      - testserver.${NS}.svc.cluster.local:8080
       - --self-panic
       - --checkpointd-addr
-      - checkpointd-server.${NS}.svc:80
+      - checkpointd-server.${NS}.svc.cluster.local:80
     env:
       - name: CHECKPOINTD_AGENT
         value: "true"
@@ -115,10 +117,12 @@ containers:
       - name: CHECKPOINTD_EGRESS_POLICY
         value: |
           rules:
-            - hostnames:
-                patterns: ["testserver.${NS}.svc"]
-            - hostnames:
-                patterns: ["checkpointd-server.${NS}.svc"]
+            - http:
+                hostnames: ["testserver.${NS}.svc.cluster.local"]
+                ports: {numbers: [8080]}
+            - http:
+                hostnames: ["checkpointd-server.${NS}.svc.cluster.local"]
+                ports: {numbers: [80]}
 # Makes the agent resilient against occasional routing failures or bugs by letting its harness reject a turn addressed to a different actor.
 volumes:
   - name: system-info
@@ -128,10 +132,10 @@ volumes:
             items:
               - field: ACTOR_METADATA_FIELD_NAME
                 path: actor-name
+# Substrate sizes each actor's sandbox by these limits, which every ActorTemplate must set.
+resources:
+  limits:
+    cpuMillicores: 1000
+    memoryBytes: 536870912
 snapshotConfig:
-  onPause: SNAPSHOT_CONTENT_SCOPE_FULL
-  onCommit: SNAPSHOT_CONTENT_SCOPE_FULL
-  storageLocation: "gs://ate-snapshots/${NS}/crash-test-selfpanic/"
-sandboxConfig:
-  sandboxClass: SANDBOX_CLASS_GVISOR
-  configName: gvisor-default
+  preferredFidelity: SNAPSHOT_FIDELITY_MEMORY

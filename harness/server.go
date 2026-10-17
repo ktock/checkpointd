@@ -39,8 +39,13 @@ func Serve(addr string, h proto.HarnessServiceServer) error {
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", addr, err)
 	}
+	return ServeListener(lis, h)
+}
+
+// ServeListener serves h's HarnessService on lis, which the caller bound.
+func ServeListener(lis net.Listener, h proto.HarnessServiceServer) error {
 	srv := grpc.NewServer(grpc.KeepaliveEnforcementPolicy(KeepaliveEnforcementPolicy))
 	proto.RegisterHarnessServiceServer(srv, h)
-	log.Printf("HarnessService listening on %s", addr)
+	log.Printf("HarnessService listening on %s", lis.Addr())
 	return srv.Serve(lis)
 }

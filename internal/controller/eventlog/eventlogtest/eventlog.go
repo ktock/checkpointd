@@ -72,6 +72,20 @@ func (m *MemoryEventLog) EventsBySessionID(_ context.Context, sessionID string) 
 	return out, nil
 }
 
+// LastSessionStep returns how many events the session has, which is the step of its last one.
+func (m *MemoryEventLog) LastSessionStep(_ context.Context, sessionID string) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	var step int64
+	for _, ev := range m.AllEvents {
+		if sessionID != "" && ev.SessionId == sessionID {
+			step++
+		}
+	}
+	return step, nil
+}
+
 // Drop removes every event for which drop returns true.
 // It is provided for testing and crash-simulation purposes.
 func (m *MemoryEventLog) Drop(drop func(*proto.StepEvent) bool) {

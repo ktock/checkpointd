@@ -27,6 +27,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,11 +43,12 @@ import (
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
 
-	"github.com/agent-substrate/substrate/pkg/proto/ateapipb"
 	"github.com/google/uuid"
 	"github.com/ktock/checkpointd/internal/ate"
 	"github.com/ktock/checkpointd/internal/harness"
 	"github.com/ktock/checkpointd/proto"
+	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
+	protolib "google.golang.org/protobuf/proto"
 )
 
 // Compile-time interface assertions.
@@ -83,20 +85,51 @@ type SubstrateHarness struct {
 	// healthCheckTimeout overrides the package default when non-zero. Only
 	// tests set it, to shrink the wait for a permanently unreachable worker.
 	healthCheckTimeout time.Duration
-	tokenFile          string
 	routerAddr         string
+	routerCertFile     string
+	routerCAFile       string
 	// egressPolicy, when set, is given to every actor before it resumes, since Substrate denies all egress to an actor without one.
-	egressPolicy *ateapipb.EgressPolicy
+	egressPolicy func() *ateapipb.EgressPolicy
+	// templateUse, when set, records the ActorTemplate of every actor before it starts and refuses one kagent may delete.
+	templateUse TemplateUse
+	// incarnations issues and resolves the tokens checkIncarnation stamps processes with.
+	incarnations Incarnations
+}
+
+// TemplateUse records which ActorTemplate each actor runs on, and refuses one kagent was told it may delete.
+type TemplateUse interface {
+	// Use records that actorID runs on template, and then refuses template when it was released, which runs before the actor is created or resumed.
+	Use(ctx context.Context, actorID string, template *ateapipb.ObjectRef) error
+	// Forget removes actorID's record once its actor is deleted.
+	Forget(ctx context.Context, actorID string) error
+}
+
+// SetTemplateUse makes every start of an actor first record its ActorTemplate with u, and every deletion forget it.
+func (h *SubstrateHarness) SetTemplateUse(u TemplateUse) {
+	h.templateUse = u
 }
 
 // SetEgressPolicy makes every actor of this harness get policy before it resumes.
 func (h *SubstrateHarness) SetEgressPolicy(policy *ateapipb.EgressPolicy) {
-	h.egressPolicy = policy
+	h.SetEgressPolicySource(func() *ateapipb.EgressPolicy { return policy })
 }
 
-// EgressPolicy returns the policy every actor of this harness gets, or nil if it has none.
+// SetEgressPolicySource makes every actor of this harness get the policy source returns when it is applied, which may change over time.
+func (h *SubstrateHarness) SetEgressPolicySource(source func() *ateapipb.EgressPolicy) {
+	h.egressPolicy = source
+}
+
+// EgressPolicy returns the policy every actor of this harness gets now, or nil if it has none.
 func (h *SubstrateHarness) EgressPolicy() *ateapipb.EgressPolicy {
-	return h.egressPolicy
+	if h.egressPolicy == nil {
+		return nil
+	}
+	return h.egressPolicy()
+}
+
+// ApplyEgressPolicy gives actorID's actor the harness's current egress policy, which a running actor applies without a restart.
+func (h *SubstrateHarness) ApplyEgressPolicy(ctx context.Context, actorID string) error {
+	return h.ensureEgressPolicy(ctx, actorID)
 }
 
 func (h *SubstrateHarness) resolvedHealthCheckTimeout() time.Duration {
@@ -112,13 +145,29 @@ type ControlAPIOptions struct {
 	// CAFile is a PEM file containing the control API's own trust bundle.
 	// Empty disables server certificate verification.
 	CAFile string
-	// TokenFile is a bearer token file. Start CONNECT-tunnels through
-	// atenet-router when set, or dials a worker pod IP directly when not.
+	// TokenFile is a bearer token file for the control API.
 	TokenFile string
-	// RouterAddr is atenet-router's CONNECT-ingress address, used to reach
-	// actor worker ports when TokenFile is set. Empty falls back to
+	// RouterAddr is atenet-router's mTLS CONNECT-ingress address, used to reach
+	// actor worker ports when RouterCertFile is set. Empty falls back to
 	// defaultActorRouterAddr.
 	RouterAddr string
+	// RouterCertFile is a PEM credential bundle, a pod certificate and its key, that atenet-router admits.
+	// Start CONNECT-tunnels through atenet-router when it is set, or dials a worker pod IP directly when not.
+	RouterCertFile string
+	// RouterCAFile is a PEM file with the trust bundle atenet-router's serving certificate chains to.
+	RouterCAFile string
+	// Incarnations issues the tokens every start checks a resumed process by, which every harness needs.
+	Incarnations Incarnations
+}
+
+// NewForTemplate creates agent id's harness, which runs actors from tmpl with egress policy, if any.
+func NewForTemplate(id string, tmpl *ateapipb.ActorTemplate, port int, policy *ateapipb.EgressPolicy, endpoint string, ctrlOpts ControlAPIOptions) (*SubstrateHarness, error) {
+	h, err := New(id, endpoint, tmpl.GetMetadata().GetAtespace(), tmpl.GetMetadata().GetName(), port, 0, ctrlOpts)
+	if err != nil {
+		return nil, fmt.Errorf("building harness: %w", err)
+	}
+	h.SetEgressPolicy(policy)
+	return h, nil
 }
 
 // New creates a new SubstrateHarness.
@@ -158,8 +207,10 @@ func New(harnessID string, endpoint string, namespace string, template string, p
 		port:                port,
 		dialOpts:            opts,
 		suspendActorTimeout: suspendActorTimeout,
-		tokenFile:           ctrlOpts.TokenFile,
 		routerAddr:          routerAddr,
+		routerCertFile:      ctrlOpts.RouterCertFile,
+		incarnations:        ctrlOpts.Incarnations,
+		routerCAFile:        ctrlOpts.RouterCAFile,
 	}, nil
 }
 
@@ -246,26 +297,58 @@ func (c bearerTokenFileCreds) GetRequestMetadata(context.Context, ...string) (ma
 
 func (c bearerTokenFileCreds) RequireTransportSecurity() bool { return true }
 
-// defaultActorRouterAddr is atenet-router's in-cluster CONNECT listener,
+// defaultActorRouterAddr is atenet-router's in-cluster mTLS CONNECT listener,
 // used when ControlAPIOptions.RouterAddr is empty. A
 // WorkerPool's own NetworkPolicy restricts ingress on worker pods to
 // app=atenet-router in ate-system only, so a plain client outside the
 // substrate mesh cannot dial a worker pod IP directly (it gets a bare TCP
 // timeout) and must CONNECT-tunnel through the router instead, the same
 // path real actor traffic takes.
-const defaultActorRouterAddr = "atenet-router.ate-system.svc:8081"
+const defaultActorRouterAddr = "atenet-router.ate-system.svc:8444"
+
+// routerServerName is the name atenet-router's serving certificate carries.
+const routerServerName = "atenet-router.ate-system.svc"
+
+// routerTLSConfig returns the TLS config atenet-router admits, reading certFile and caFile again on every call since the kubelet rotates them.
+func routerTLSConfig(certFile, caFile string) (*tls.Config, error) {
+	cert, err := tls.LoadX509KeyPair(certFile, certFile)
+	if err != nil {
+		return nil, fmt.Errorf("loading atenet-router client certificate %s: %w", certFile, err)
+	}
+	cfg := &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}, ServerName: routerServerName}
+	if caFile != "" {
+		pem, err := os.ReadFile(caFile)
+		if err != nil {
+			return nil, fmt.Errorf("reading atenet-router CA file %s: %w", caFile, err)
+		}
+		cfg.RootCAs = x509.NewCertPool()
+		if !cfg.RootCAs.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("atenet-router CA file %s contains no certificates", caFile)
+		}
+	}
+	return cfg, nil
+}
 
 // targetActorHeader names the actor atenet-router routes a CONNECT request to, as "<atespace>/<actor>".
 const targetActorHeader = "ate-target-actor"
 
 // dialThroughRouter opens a plaintext connection to the given port of the actor named name in atespace by
 // CONNECT-tunneling through atenet-router, since a worker pod is not reachable directly (see defaultActorRouterAddr).
-func dialThroughRouter(ctx context.Context, routerAddr, atespace, name, port string) (net.Conn, error) {
+func dialThroughRouter(ctx context.Context, routerAddr string, tlsConfig *tls.Config, atespace, name, port string) (net.Conn, error) {
 	// The router routes on the target-actor header and takes only the port from the authority.
 	authority := net.JoinHostPort(name+"."+atespace, port)
 	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", routerAddr)
 	if err != nil {
 		return nil, fmt.Errorf("dialing atenet-router at %s: %w", routerAddr, err)
+	}
+	// atenet-router admits a CONNECT only over TLS with a client certificate it trusts.
+	if tlsConfig != nil {
+		tlsConn := tls.Client(conn, tlsConfig)
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("TLS handshake with atenet-router at %s: %w", routerAddr, err)
+		}
+		conn = tlsConn
 	}
 	req := &http.Request{
 		Method: http.MethodConnect,
@@ -307,23 +390,51 @@ func (c *bufferedConn) Read(p []byte) (int, error) { return c.reader.Read(p) }
 
 // DeleteActor deletes the Substrate actor backing conversationID.
 func (h *SubstrateHarness) DeleteActor(ctx context.Context, conversationID string) error {
-	return h.ateClient.DeleteActor(ctx, conversationID)
+	if err := h.ateClient.DeleteActor(ctx, conversationID); err != nil {
+		return err
+	}
+	return h.forgetTemplate(ctx, conversationID)
 }
 
 // resumeActor ensures conversationID's actor is running with an assigned
 // worker, declaratively driven by whatever state GetActor reports.
-func (h *SubstrateHarness) resumeActor(ctx context.Context, conversationID string) (*ateapipb.Actor, error) {
+func (h *SubstrateHarness) resumeActor(ctx context.Context, conversationID string) (actor *ateapipb.Actor, created bool, err error) {
+	actor, err = h.resumeOrCreateActor(ctx, conversationID, &created)
+	return actor, created, err
+}
+
+// resumeOrCreateActor is resumeActor, which sets *created when it created the actor.
+func (h *SubstrateHarness) resumeOrCreateActor(ctx context.Context, conversationID string, created *bool) (*ateapipb.Actor, error) {
 	actor, err := h.ateClient.GetActor(ctx, conversationID)
 	if err != nil {
 		if status.Code(err) != codes.NotFound {
 			return nil, fmt.Errorf("failed to look up actor %s: %w", conversationID, err)
 		}
-		if _, err := h.ateClient.CreateActor(ctx, conversationID); err != nil && status.Code(err) != codes.AlreadyExists {
+		// The use is recorded before the actor exists, so a release that comes later sees it and keeps the ActorTemplate.
+		if err := h.useTemplate(ctx, conversationID, h.ateClient.Template()); err != nil {
+			return nil, err
+		}
+		if _, err := h.ateClient.CreateActor(ctx, conversationID); err != nil {
+			if status.Code(err) == codes.AlreadyExists {
+				// The read was stale, so the next attempt takes the existing actor's path, which reads its ActorTemplate from the actor.
+				return nil, fmt.Errorf("actor %s exists although it was read as missing, so the start is retried: %w", conversationID, err)
+			}
 			return nil, fmt.Errorf("failed to create substrate actor %s: %w", conversationID, err)
 		}
+		*created = true
 		return h.doResumeActor(ctx, conversationID)
 	}
 
+	if err := h.useTemplate(ctx, conversationID, actor.GetActorTemplate()); err != nil {
+		// An existing actor's use was recorded before it was created, so a release could only pass it by when no record exists, and its ActorTemplate is then lost to it.
+		return nil, fmt.Errorf("%w: %w", err, harness.ErrActorLost)
+	}
+	actor, err = h.recoverActor(ctx, conversationID, actor)
+	return actor, lostIfTemplateGone(err)
+}
+
+// recoverActor brings conversationID's existing actor, in whatever state Substrate reports, back to RUNNING.
+func (h *SubstrateHarness) recoverActor(ctx context.Context, conversationID string, actor *ateapipb.Actor) (*ateapipb.Actor, error) {
 	switch actor.GetStatus().GetState() {
 	case ateapipb.ActorState_ACTOR_STATE_SUSPENDED, ateapipb.ActorState_ACTOR_STATE_RUNNING:
 		// Already resumable as-is.
@@ -334,7 +445,7 @@ func (h *SubstrateHarness) resumeActor(ctx context.Context, conversationID strin
 		slog.WarnContext(ctx, "crash recovery: actor CRASHED; reverting it to its own last completed checkpoint",
 			slog.String("conversation_id", conversationID),
 			slog.Int64("actor_version", actor.GetMetadata().GetVersion()),
-			slog.String("external_snapshot", actor.GetStatus().GetExternalSnapshot().GetSnapshotUri()))
+			slog.String("snapshot", resumedSnapshot(actor.GetStatus()).GetUuid()))
 		if err := h.revertActor(ctx, conversationID); err != nil {
 			return nil, err
 		}
@@ -345,28 +456,19 @@ func (h *SubstrateHarness) resumeActor(ctx context.Context, conversationID strin
 				// Reverting now could roll back state that the still-running original suspend may commit.
 				return nil, fmt.Errorf("actor %s's own suspend is still genuinely in progress (%s); not reverting it while it might still complete: %w", conversationID, err.Error(), err)
 			}
-			if actor.GetStatus().GetWorkerAssignment().GetWorker() == nil {
-				// RevertActor rejects SUSPENDING and there is no worker whose release would crash the actor into a revertable state.
-				return nil, fmt.Errorf("actor %s is stuck SUSPENDING without a worker to release, which Substrate cannot revert; retrying the suspend: %w", conversationID, err)
-			}
-			slog.WarnContext(ctx, "crash recovery: actor stuck SUSPENDING could not be re-suspended either; reverting it to its own last completed checkpoint instead",
-				slog.String("conversation_id", conversationID), slog.Any("error", err))
-			if err := h.releaseWorker(ctx, conversationID, actor); err != nil {
-				return nil, err
-			}
-			if err := h.revertActor(ctx, conversationID); err != nil {
-				return nil, err
-			}
+			// Substrate crashes an actor whose atelet fails a call for good and keeps it for a retry otherwise, so the suspend is retried and a crash is reverted then.
+			return nil, fmt.Errorf("actor %s is stuck SUSPENDING and its suspend failed again, so it is retried: %w", conversationID, err)
 		}
 	case ateapipb.ActorState_ACTOR_STATE_DELETING:
 		// Substrate's DeleteActor releases the actor's snapshots even when its terminate step fails, so a DELETING actor cannot be recovered and its deletion is finished instead.
 		slog.WarnContext(ctx, "actor is DELETING because an earlier delete of it never finished; finishing that delete so the next attempt starts from a fresh actor",
 			slog.String("conversation_id", conversationID))
-		if err := h.releaseWorker(ctx, conversationID, actor); err != nil {
-			return nil, err
-		}
-		if err := h.ateClient.DeleteActor(ctx, conversationID); err != nil {
+		// The deletion names the actor this read found, so a stale read never deletes an actor created since.
+		if err := h.ateClient.DeleteActorUID(ctx, conversationID, actor.GetMetadata().GetUid()); err != nil {
 			return nil, fmt.Errorf("failed to finish deleting actor %s: %w", conversationID, err)
+		}
+		if err := h.forgetTemplate(ctx, conversationID); err != nil {
+			return nil, err
 		}
 		return nil, fmt.Errorf("actor %s was being deleted and its deletion is now finished; retry to start from a fresh actor", conversationID)
 	default:
@@ -375,18 +477,6 @@ func (h *SubstrateHarness) resumeActor(ctx context.Context, conversationID strin
 			conversationID, actor.GetStatus().GetState())
 	}
 	return h.doResumeActor(ctx, conversationID)
-}
-
-// releaseWorker deletes the worker hosting actor, which is the only way to force an actor with an unreachable worker into CRASHED.
-func (h *SubstrateHarness) releaseWorker(ctx context.Context, conversationID string, actor *ateapipb.Actor) error {
-	worker := actor.GetStatus().GetWorkerAssignment().GetWorker()
-	if worker == nil {
-		return nil
-	}
-	if err := h.ateClient.DeleteWorker(ctx, worker); err != nil {
-		return fmt.Errorf("failed to release actor %s from its worker %s: %w", conversationID, worker.GetName(), err)
-	}
-	return nil
 }
 
 // revertActor returns conversationID's actor to SUSPENDED at its last completed snapshot, ready for ResumeActor.
@@ -414,34 +504,50 @@ func (h *SubstrateHarness) doResumeActor(ctx context.Context, conversationID str
 	return actor, nil
 }
 
-// ensureEgressPolicy gives conversationID's actor the configured egress policy, which is a no-op if it already has one.
+// ensureEgressPolicy gives conversationID's actor the harness's current egress policy, which is a no-op if it already has it.
 // It runs before every resume so an actor whose first attempt failed after creation still ends up with its policy.
 func (h *SubstrateHarness) ensureEgressPolicy(ctx context.Context, conversationID string) error {
-	if h.egressPolicy == nil {
+	policy := h.EgressPolicy()
+	if policy == nil {
 		return nil
 	}
-	if err := h.ateClient.CreateActorEgressPolicy(ctx, conversationID, h.egressPolicy); err != nil && status.Code(err) != codes.AlreadyExists {
-		return fmt.Errorf("failed to give actor %s its egress policy: %w", conversationID, err)
+	// A newer policy may arrive while an older one is written, so the write repeats until the policy it wrote is still the current one.
+	for range 5 {
+		if err := h.ateClient.EnsureActorEgressPolicy(ctx, conversationID, policy); err != nil {
+			return fmt.Errorf("failed to give actor %s its egress policy: %w", conversationID, err)
+		}
+		current := h.EgressPolicy()
+		if protolib.Equal(current, policy) {
+			return nil
+		}
+		policy = current
 	}
-	return nil
+	return fmt.Errorf("actor %s's egress policy kept changing while it was applied", conversationID)
 }
 
 // dialAndWaitHealthy dials actor's assigned worker's HarnessService.
 // It CONNECT-tunnels through atenet-router, since a worker pod IP is not
 // directly reachable.
 func (h *SubstrateHarness) dialAndWaitHealthy(ctx context.Context, conversationID string, actor *ateapipb.Actor) (*grpc.ClientConn, error) {
-	workerPodIP := actor.GetStatus().GetWorkerAssignment().GetWorkerPodIp()
+	var workerPodIP string
+	if ips := actor.GetStatus().GetWorkerAssignment().GetWorkerPodIps(); len(ips) > 0 {
+		workerPodIP = ips[0]
+	}
 	if workerPodIP == "" {
 		return nil, fmt.Errorf("actor %s has no active worker IP address", conversationID)
 	}
 	dialTarget := fmt.Sprintf("%s:%d", workerPodIP, h.port)
 	dialOpts := h.dialOpts
 	viaRouter := ""
-	if tokenFileReadable(h.tokenFile) {
+	if h.routerCertFile != "" {
 		dialTarget = fmt.Sprintf("%s.%s:%d", conversationID, h.namespace, h.port)
 		dialOpts = append([]grpc.DialOption{
 			grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
-				return dialThroughRouter(ctx, h.routerAddr, h.namespace, conversationID, strconv.Itoa(h.port))
+				tlsConfig, err := routerTLSConfig(h.routerCertFile, h.routerCAFile)
+				if err != nil {
+					return nil, err
+				}
+				return dialThroughRouter(ctx, h.routerAddr, tlsConfig, h.namespace, conversationID, strconv.Itoa(h.port))
 			}),
 		}, h.dialOpts...)
 		viaRouter = fmt.Sprintf(" (via atenet-router %s)", h.routerAddr)
@@ -458,36 +564,36 @@ func (h *SubstrateHarness) dialAndWaitHealthy(ctx context.Context, conversationI
 }
 
 // Start implements Harness interface. It creates/resumes the target actor.
-func (h *SubstrateHarness) Start(ctx context.Context, conversationID string, config []byte) (harness.Execution, error) {
+func (h *SubstrateHarness) Start(ctx context.Context, conversationID string, config []byte, resume harness.ResumePoint) (harness.Execution, error) {
 	if conversationID == "" {
 		return nil, errors.New("SubstrateHarness needs valid conversationID")
 	}
 
-	actor, err := h.resumeActor(ctx, conversationID)
+	actor, created, err := h.resumeActor(ctx, conversationID)
 	if err != nil {
+		return nil, err
+	}
+	if err := h.checkResumed(ctx, conversationID, actor, created, resume); err != nil {
 		return nil, err
 	}
 
 	conn, err := h.dialAndWaitHealthy(ctx, conversationID, actor)
 	if err != nil {
-		// Substrate reports this actor RUNNING with a seemingly valid
-		// WorkerAssignment, yet its worker never became reachable (e.g.
-		// a guest process that panics and dies in-process inside a
-		// sandbox whose host pod never restarts). Forcibly delete the worker
-		// to move the state to CRASHED and report this as retryable. The relay's
-		// own backoff loop retries this Start call, and resumeActor's own CRASHED
-		// case recovers it then.
-		if worker := actor.GetStatus().GetWorkerAssignment().GetWorker(); worker != nil {
-			slog.WarnContext(ctx, "crash recovery: actor RUNNING but its worker never became reachable; releasing it for recovery on retry",
-				slog.String("conversation_id", conversationID),
-				slog.String("worker", worker.GetName()),
-				slog.Int64("actor_version", actor.GetMetadata().GetVersion()),
-				slog.String("external_snapshot", actor.GetStatus().GetExternalSnapshot().GetSnapshotUri()))
-			if delErr := h.ateClient.DeleteWorker(ctx, worker); delErr != nil {
-				return nil, fmt.Errorf("%w (also failed to release its unreachable worker %s: %v)", err, worker.GetName(), delErr)
-			}
+		// Substrate reports this actor RUNNING, yet its harness never became reachable, as when its guest process died inside a sandbox whose worker lives on.
+		// Reverting a RUNNING actor terminates its sandbox and returns it to its last completed checkpoint without touching the worker, which may host other actors.
+		slog.WarnContext(ctx, "crash recovery: actor RUNNING but unreachable; reverting it to its own last completed checkpoint",
+			slog.String("conversation_id", conversationID),
+			slog.Int64("actor_version", actor.GetMetadata().GetVersion()),
+			slog.String("snapshot", resumedSnapshot(actor.GetStatus()).GetUuid()))
+		if revertErr := h.revertActor(ctx, conversationID); revertErr != nil {
+			return nil, fmt.Errorf("%w (also failed to revert it: %v)", err, revertErr)
 		}
 		return nil, fmt.Errorf("substrate actor %s's worker unreachable: %w", conversationID, err)
+	}
+	incarnation, err := h.checkIncarnation(ctx, conversationID, conn, resume.Incarnation)
+	if err != nil {
+		conn.Close()
+		return nil, err
 	}
 
 	return &substrateExecution{
@@ -498,7 +604,8 @@ func (h *SubstrateHarness) Start(ctx context.Context, conversationID string, con
 		client:                proto.NewHarnessServiceClient(conn),
 		config:                config,
 		suspendActorTimeout:   h.resolvedSuspendActorTimeout(),
-		preCheckpointSnapshot: actor.GetStatus().GetExternalSnapshot().GetSnapshotUri(),
+		preCheckpointSnapshot: resumedSnapshot(actor.GetStatus()).GetUuid(),
+		incarnation:           incarnation,
 	}, nil
 }
 
@@ -565,6 +672,8 @@ type substrateExecution struct {
 	// preCheckpointSnapshot is this actor's own external snapshot URI before
 	// this turn ran.
 	preCheckpointSnapshot string
+	// incarnation is the token of the process this turn runs in, which its checkpoint records.
+	incarnation string
 
 	mu      sync.Mutex
 	pending []*proto.Step
@@ -590,6 +699,9 @@ func (e *substrateExecution) Run(ctx context.Context, handler harness.Handler) e
 	e.pending = nil
 	e.mu.Unlock()
 
+	// Canceling on return also unblocks a Recv DrainStream abandoned when the harness went silent.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	stream, err := e.client.Connect(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to open harness service stream: %w", err)
@@ -619,10 +731,10 @@ func (e *substrateExecution) Run(ctx context.Context, handler harness.Handler) e
 	}
 
 	// Drain HarnessResponse frames until the terminal HarnessEnd.
-	return harness.DrainStream(ctx, stream, e.execID, handler)
+	return harness.DrainHeartbeatStream(ctx, stream, e.execID, handler)
 }
 
-func (e *substrateExecution) Checkpoint(ctx context.Context) error {
+func (e *substrateExecution) Checkpoint(ctx context.Context) (harness.Checkpoint, error) {
 	slog.InfoContext(ctx, "Suspending SubstrATE actor",
 		slog.String("conversation_id", e.conversationID),
 		slog.String("exec_id", e.execID),
@@ -648,7 +760,7 @@ func (e *substrateExecution) Checkpoint(ctx context.Context) error {
 			slog.Duration("timeout", timeout),
 			slog.Bool("deadline_exceeded", errors.Is(suspendCtx.Err(), context.DeadlineExceeded)),
 			slog.Any("error", err))
-		return fmt.Errorf("failed to suspend substrate actor %s: %w", e.conversationID, err)
+		return harness.Checkpoint{}, fmt.Errorf("failed to suspend substrate actor %s: %w", e.conversationID, err)
 	}
 	if elapsed > timeout/2 {
 		slog.WarnContext(ctx, "SuspendActor call succeeded but took most of its own client-side timeout budget",
@@ -657,20 +769,27 @@ func (e *substrateExecution) Checkpoint(ctx context.Context) error {
 			slog.Duration("elapsed", elapsed),
 			slog.Duration("timeout", timeout))
 	}
-	// An unchanged name here, despite SuspendActor reporting success, means
+	// An unchanged snapshot here, despite SuspendActor reporting success, means
 	// this turn's progress was silently not recorded (e.g. because of worker
 	// crash). Returning an error here keeps the turn uncommitted (PENDING),
 	// so the caller's retry loop re-attempts the whole turn from a fresh Start.
-	got := resp.GetActor().GetStatus().GetExternalSnapshot().GetSnapshotUri()
-	if got == "" || got == e.preCheckpointSnapshot {
-		slog.WarnContext(ctx, "SuspendActor reported success but this actor's own external snapshot did not advance -- treating as a checkpoint failure",
+	st := resp.GetActor().GetStatus()
+	snapshot := durableSnapshot(st)
+	got := snapshot.GetUuid()
+	if got == "" || got == e.preCheckpointSnapshot || snapshot.GetGeneration() != st.GetLastAssignedGeneration() {
+		slog.WarnContext(ctx, "SuspendActor reported success but this actor's own durable snapshot did not advance -- treating as a checkpoint failure",
 			slog.String("conversation_id", e.conversationID),
 			slog.String("exec_id", e.execID),
 			slog.String("pre_checkpoint_snapshot", e.preCheckpointSnapshot),
 			slog.String("post_checkpoint_snapshot", got))
-		return fmt.Errorf("SuspendActor for substrate actor %s reported success but its own external snapshot did not advance (still %q): this turn's own state was not actually recorded durably", e.conversationID, got)
+		return harness.Checkpoint{}, fmt.Errorf("SuspendActor for substrate actor %s reported success but its own durable snapshot did not advance (still %q): this turn's own state was not actually recorded durably", e.conversationID, got)
 	}
-	return nil
+	// A snapshot without memory can't resume the agent where it left off, so the turn stays uncommitted and is retried.
+	if snapshot.GetFidelity() != ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY {
+		return harness.Checkpoint{}, fmt.Errorf("SuspendActor for substrate actor %s recorded snapshot %s with fidelity %s instead of memory", e.conversationID, got, snapshot.GetFidelity())
+	}
+	// The snapshot's UUID names exactly one snapshot, so it is the checkpoint's ID.
+	return harness.Checkpoint{ID: got, Incarnation: e.incarnation}, nil
 }
 
 func (e *substrateExecution) Close(ctx context.Context) error {
@@ -678,4 +797,178 @@ func (e *substrateExecution) Close(ctx context.Context) error {
 		e.conn.Close()
 	}
 	return nil
+}
+
+// actorTemplateNotFound is the message Substrate's FailedPrecondition starts with when an actor names an ActorTemplate that no longer exists.
+const actorTemplateNotFound = "actor template not found"
+
+// lostIfTemplateGone returns err wrapping harness.ErrActorLost when Substrate refused an existing actor because its ActorTemplate is gone, and err as it is otherwise.
+// Substrate has no error detail for it, so the message its errActorTemplateNotFound sets is matched.
+func lostIfTemplateGone(err error) error {
+	var grpcErr interface{ GRPCStatus() *status.Status }
+	if !errors.As(err, &grpcErr) {
+		return err
+	}
+	// The status is read from the gRPC error itself, since status.FromError gives a wrapped error the wrapper's whole message.
+	if st := grpcErr.GRPCStatus(); st.Code() == codes.FailedPrecondition && strings.HasPrefix(st.Message(), actorTemplateNotFound) {
+		return fmt.Errorf("%w: %w", err, harness.ErrActorLost)
+	}
+	return err
+}
+
+// useTemplate records that conversationID's actor runs on template, and returns the refusal when template was released.
+func (h *SubstrateHarness) useTemplate(ctx context.Context, conversationID string, template *ateapipb.ObjectRef) error {
+	if h.templateUse == nil {
+		return nil
+	}
+	if err := h.templateUse.Use(ctx, conversationID, template); err != nil {
+		return fmt.Errorf("actor %s may not run on ActorTemplate %s/%s: %w", conversationID, template.GetAtespace(), template.GetName(), err)
+	}
+	return nil
+}
+
+// forgetTemplate removes the records of conversationID's ActorTemplates and incarnation tokens once its actor is deleted.
+func (h *SubstrateHarness) forgetTemplate(ctx context.Context, conversationID string) error {
+	if h.incarnations != nil {
+		if err := h.incarnations.Forget(ctx, conversationID); err != nil {
+			return err
+		}
+	}
+	if h.templateUse == nil {
+		return nil
+	}
+	return h.templateUse.Forget(ctx, conversationID)
+}
+
+// resumedSnapshot returns the snapshot an actor with status resumed from, or nil when it booted without one.
+// It is Substrate's own choice (snapshotToResume in v1.0.0): the newest snapshot that is on a node or has a completed durable copy.
+func resumedSnapshot(status *ateapipb.ActorStatus) *ateapipb.Snapshot {
+	return latestSnapshot(status, func(s *ateapipb.Snapshot) bool {
+		return s.GetLocality() != "" || s.GetDurableSnapshot().GetState() == ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED
+	})
+}
+
+// durableSnapshot returns the newest snapshot of status whose durable copy is completed, or nil if it has none.
+func durableSnapshot(status *ateapipb.ActorStatus) *ateapipb.Snapshot {
+	return latestSnapshot(status, func(s *ateapipb.Snapshot) bool {
+		return s.GetDurableSnapshot().GetState() == ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED
+	})
+}
+
+// latestSnapshot returns the snapshot of status with the highest generation among those that match.
+func latestSnapshot(status *ateapipb.ActorStatus, matches func(*ateapipb.Snapshot) bool) *ateapipb.Snapshot {
+	var latest *ateapipb.Snapshot
+	for _, s := range status.GetSnapshots() {
+		if matches(s) && (latest == nil || s.GetGeneration() > latest.GetGeneration()) {
+			latest = s
+		}
+	}
+	return latest
+}
+
+// checkResumed checks that conversationID's actor resumed from the checkpoint resume names with its memory, and never lets one that resumed otherwise run.
+// A stale or memoryless resume is reverted before the actor runs or is suspended, since suspending it would make Substrate prune the committed checkpoint for good.
+func (h *SubstrateHarness) checkResumed(ctx context.Context, conversationID string, actor *ateapipb.Actor, created bool, resume harness.ResumePoint) error {
+	if err := h.checkResumedCheckpoint(ctx, conversationID, actor, created, resume); err != nil {
+		return err
+	}
+	return h.checkResumedMemory(ctx, conversationID, actor)
+}
+
+// checkResumedMemory checks that the actor's own snapshot it resumed from holds memory at all, which a fresh reply reports.
+// Whether Substrate restored that memory is checkIncarnation's to tell, since Substrate restores less than a snapshot holds without failing.
+func (h *SubstrateHarness) checkResumedMemory(ctx context.Context, conversationID string, actor *ateapipb.Actor) error {
+	snapshot := resumedSnapshot(actor.GetStatus())
+	// A new actor's golden snapshot holds no turn of the conversation, so booting it fresh loses nothing.
+	if snapshot == nil || snapshot.GetOwner() != ateapipb.SnapshotOwner_SNAPSHOT_OWNER_ACTOR {
+		return nil
+	}
+	if snapshot.GetFidelity() != ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY {
+		return fmt.Errorf("actor %s's snapshot %s holds no memory (fidelity %s), so its committed turns are gone: %w", conversationID, snapshot.GetUuid(), snapshot.GetFidelity(), harness.ErrActorLost)
+	}
+	return nil
+}
+
+// checkIncarnation checks that the process conversationID's actor runs is the one its committed checkpoint captured, and returns that process's token.
+// A process holds its token only in memory, so any fresh boot loses it, whatever Substrate's reason was.
+// Nothing has run in the process yet, so a mismatch reverts the actor, never running or suspending it, and the start is retried.
+func (h *SubstrateHarness) checkIncarnation(ctx context.Context, conversationID string, conn *grpc.ClientConn, committed string) (string, error) {
+	if h.incarnations == nil {
+		return "", fmt.Errorf("substrate harness %s has no incarnation registry, so it can't check actor %s's process", h.harnessID, conversationID)
+	}
+	client := proto.NewHarnessServiceClient(conn)
+	claim := func(token string) (string, error) {
+		resp, err := client.ClaimIncarnation(ctx, &proto.ClaimIncarnationRequest{Token: token})
+		if err != nil {
+			return "", fmt.Errorf("asking actor %s's process for its incarnation: %w", conversationID, err)
+		}
+		return resp.GetToken(), nil
+	}
+	held, err := claim("")
+	if err != nil {
+		return "", err
+	}
+	if committed != "" {
+		if held == committed {
+			return held, nil
+		}
+		return "", h.revertForeignProcess(ctx, conversationID, held, "the committed checkpoint's process "+committed)
+	}
+	// Nothing committed a token yet, so a held one can only come from this actor's own uncommitted turn.
+	if held != "" {
+		owner, err := h.incarnations.Owner(ctx, held)
+		if err != nil {
+			return "", err
+		}
+		if owner == conversationID {
+			return held, nil
+		}
+		return "", h.revertForeignProcess(ctx, conversationID, held, "a process of its own")
+	}
+	token, err := h.incarnations.Issue(ctx, conversationID)
+	if err != nil {
+		return "", err
+	}
+	if held, err = claim(token); err != nil {
+		return "", err
+	}
+	if held != token {
+		return "", fmt.Errorf("actor %s's process took token %q while it was stamped with %q, so the start is retried", conversationID, held, token)
+	}
+	return token, nil
+}
+
+// revertForeignProcess reverts conversationID's actor, whose process holds held instead of want, and returns the retryable error the start fails with.
+func (h *SubstrateHarness) revertForeignProcess(ctx context.Context, conversationID, held, want string) error {
+	slog.WarnContext(ctx, "actor's process is not the one its checkpoint captured, so its memory is gone; reverting it and retrying",
+		slog.String("conversation_id", conversationID),
+		slog.String("held_incarnation", held),
+		slog.String("want", want))
+	if err := h.revertActor(ctx, conversationID); err != nil {
+		return fmt.Errorf("actor %s's process holds incarnation %q instead of %s, and reverting it failed: %w", conversationID, held, want, err)
+	}
+	return fmt.Errorf("actor %s's process holds incarnation %q instead of %s, so it was reverted to be resumed again", conversationID, held, want)
+}
+
+// checkResumedCheckpoint checks that the actor resumed from the checkpoint resume names, or from a newer one of a pending turn.
+func (h *SubstrateHarness) checkResumedCheckpoint(ctx context.Context, conversationID string, actor *ateapipb.Actor, created bool, resume harness.ResumePoint) error {
+	got := resumedSnapshot(actor.GetStatus()).GetUuid()
+	switch {
+	case resume.Committed == "" || got == resume.Committed:
+		return nil
+	case created:
+		// Substrate keeps no snapshot older than an actor's newest, so a new actor can never come back to a committed checkpoint.
+		return fmt.Errorf("actor %s was created again after checkpoint %s was committed, so that checkpoint is gone: %w", conversationID, resume.Committed, harness.ErrActorLost)
+	case resume.Pending && !slices.Contains(resume.Earlier, got):
+		// A pending turn's own suspend may have written a newer checkpoint before a crash, which the harness deduplicates the turn on.
+		return nil
+	}
+	slog.WarnContext(ctx, "actor resumed from a checkpoint other than the committed one; reverting it and retrying until Substrate resumes the committed one",
+		slog.String("conversation_id", conversationID),
+		slog.String("resumed", got),
+		slog.String("committed", resume.Committed))
+	if err := h.revertActor(ctx, conversationID); err != nil {
+		return fmt.Errorf("actor %s resumed checkpoint %q instead of the committed %q, and reverting it failed: %w", conversationID, got, resume.Committed, err)
+	}
+	return fmt.Errorf("actor %s resumed checkpoint %q instead of the committed %q, so it was reverted to be resumed again", conversationID, got, resume.Committed)
 }

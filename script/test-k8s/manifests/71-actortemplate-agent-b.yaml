@@ -46,10 +46,10 @@ volumes:
             items:
               - field: ACTOR_METADATA_FIELD_NAME
                 path: actor-name
+# Substrate sizes each actor's sandbox by these limits, which every ActorTemplate must set.
+resources:
+  limits:
+    cpuMillicores: 1000
+    memoryBytes: 536870912
 snapshotConfig:
-  onPause: SNAPSHOT_CONTENT_SCOPE_FULL
-  onCommit: SNAPSHOT_CONTENT_SCOPE_FULL
-  storageLocation: "gs://ate-snapshots/${NS}/agent-b/"
-sandboxConfig:
-  sandboxClass: SANDBOX_CLASS_GVISOR
-  configName: gvisor-default
+  preferredFidelity: SNAPSHOT_FIDELITY_MEMORY

@@ -1,0 +1,4 @@
+[submodule "third-party/kagent"]
+	path = third-party/kagent
+	url = https://github.com/ktock/kagent
+	branch = poc

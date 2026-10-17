@@ -16,7 +16,7 @@
 subtest_crash_test_external() {
   log "sending a message to crash-test-external"
   local CRASH_EXT_ID="crash-ext-$(date +%s)"
-  local crash_ext_out crash_ext_task_id crash_ext_tenant
+  local crash_ext_out crash_ext_task_id crash_ext_context
   # --immediate: this test needs the task id back before the workflow
   # completes, to inject the worker-pod crash mid-turn -- without it, this
   # call would now block for the whole workflow (a2a-go's own reference
@@ -24,7 +24,7 @@ subtest_crash_test_external() {
   crash_ext_out="$(a2a_cli send --immediate "$CRASH_EXT_URL" -o json "$CRASH_EXT_ID")" || fail "a2a send to crash-test-external failed"
   crash_ext_task_id="$(echo "$crash_ext_out" | jq -r '.id // empty')"
   [[ -n "$crash_ext_task_id" && "$crash_ext_task_id" != "null" ]] || fail "a2a send to crash-test-external did not return a task id (output: $crash_ext_out)"
-  crash_ext_tenant="$(taskTenant "$crash_ext_out")"
+  crash_ext_context="$(taskContext "$crash_ext_out")"
   log "  task $crash_ext_task_id submitted"
 
   log "  waiting for crash-test-external to signal readiness via testserver (up to 180s)"
@@ -34,7 +34,7 @@ subtest_crash_test_external() {
   log "  crash-test-external signaled readiness -- it's now retrying against long-wait for its own go signal (see script/test-k8s/agents/crash_test_agent), so there's no rush -- resolving its own worker pod"
 
   local crash_ext_worker crash_ext_worker_ns crash_ext_worker_pod
-  crash_ext_worker="$(resolveWorkerPod "$CRASH_EXT_URL" "$crash_ext_task_id" "$crash_ext_tenant" "crash-test-external")" \
+  crash_ext_worker="$(resolveWorkerPod "$CRASH_EXT_URL" "$crash_ext_task_id" "$crash_ext_context" "crash-test-external")" \
     || fail "could not resolve crash-test-external's own worker pod within the expected time"
   crash_ext_worker_ns="${crash_ext_worker%% *}"
   crash_ext_worker_pod="${crash_ext_worker##* }"
@@ -46,9 +46,9 @@ subtest_crash_test_external() {
     || fail "failed to POST the go signal to crash-test-external"
 
   log "  polling for crash-test-external's task to recover (via recoverCrashedActor) and complete"
-  pollTaskState "$CRASH_EXT_URL" "$crash_ext_task_id" "$crash_ext_tenant" TASK_STATE_COMPLETED \
+  pollTaskState "$CRASH_EXT_URL" "$crash_ext_task_id" "$crash_ext_context" TASK_STATE_COMPLETED \
     || { dump_checkpointd_server_logs; dump_testserver_diagnostics; dump_harness_worker_logs; fail "crash-test-external task $crash_ext_task_id never recovered/completed after its worker pod was force-deleted (last response: $LAST_GET_OUT)"; }
-  checkCallNotRepeated "$crash_ext_tenant" "echo-agent" 3 "crash-test-external"
+  checkCallNotRepeated "$crash_ext_context" "echo-agent" 3 "crash-test-external"
   checkEnteredOnce "$CRASH_EXT_ID" "crash-test-external"
   log "  crash-test-external recovered from a real worker-pod crash and completed, with echo-agent invoked exactly 3 times total (call-1 confirmed not repeated) and its own workflow entered exactly once (no full-refresh discard)"
 }

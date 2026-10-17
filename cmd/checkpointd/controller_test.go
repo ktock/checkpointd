@@ -21,9 +21,7 @@ import (
 	"testing"
 
 	config "github.com/ktock/checkpointd/internal/config/checkpointd"
-	"github.com/ktock/checkpointd/internal/harness"
 	"github.com/ktock/checkpointd/internal/harness/substrate"
-	"github.com/ktock/checkpointd/proto"
 )
 
 // TestNewController_DuplicateSubstrateIDFails is the regression test for
@@ -38,53 +36,11 @@ func TestNewController_DuplicateSubstrateIDFails(t *testing.T) {
 			},
 		},
 	}
-	_, _, err := newController(context.Background(), cfg, substrate.ControlAPIOptions{})
+	_, _, _, err := newController(context.Background(), cfg, substrate.ControlAPIOptions{})
 	if err == nil {
 		t.Fatal("newController err = nil, want an error for a duplicated registry.substrate id")
 	}
 	if !strings.Contains(err.Error(), "dup-agent") {
 		t.Errorf("newController err = %q, want it to name the duplicated id %q", err, "dup-agent")
-	}
-}
-
-// noOutputExecution completes its turn without ever calling OnMessage --
-// standing in for an agent whose Execute() yields nothing at all, for
-// TestRawExec_NoOutputErrors.
-type noOutputExecution struct{}
-
-func (noOutputExecution) ID() string { return "no-output" }
-func (noOutputExecution) Queue(ctx context.Context, steps ...*proto.Step) error {
-	return nil
-}
-func (noOutputExecution) Run(ctx context.Context, handler harness.Handler) error {
-	return handler.OnComplete(ctx, "no-output")
-}
-func (noOutputExecution) Checkpoint(ctx context.Context) error { return nil }
-func (noOutputExecution) Close(ctx context.Context) error      { return nil }
-
-type noOutputHarness struct{}
-
-func (noOutputHarness) Start(ctx context.Context, conversationID string, config []byte) (harness.Execution, error) {
-	return noOutputExecution{}, nil
-}
-
-// TestRawExec_NoOutputErrors confirms rawExec fails loudly when a turn
-// completes successfully but produces no output text at all, instead of
-// silently returning "" for its own caller (execA2A) to then fail on with a
-// confusing "not an A2A message" error further downstream.
-func TestRawExec_NoOutputErrors(t *testing.T) {
-	c, _, _ := newTestServerController(t, map[string]harness.Harness{"a": noOutputHarness{}})
-	ctx := context.Background()
-
-	_, err := rawExec(ctx, c, &proto.CreateInteractionEvent{
-		AgentId:        "a",
-		ConversationId: "conv-1",
-		Inputs:         []*proto.Step{userStep("hi")},
-	})
-	if err == nil {
-		t.Fatal("rawExec with an agent that produced no output: got nil error, want one")
-	}
-	if !strings.Contains(err.Error(), "no output") {
-		t.Errorf("err = %q, want it to mention the agent producing no output", err)
 	}
 }

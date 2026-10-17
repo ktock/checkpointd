@@ -19,7 +19,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/agent-substrate/substrate/pkg/proto/ateapipb"
+	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -58,6 +58,11 @@ func NewClient(ns, template, target string, opts ...grpc.DialOption) (*Client, e
 		template:  template,
 		conn:      conn,
 	}, nil
+}
+
+// Template returns the ActorTemplate this client creates actors from.
+func (c *Client) Template() *ateapipb.ObjectRef {
+	return &ateapipb.ObjectRef{Atespace: c.namespace, Name: c.template}
 }
 
 // CreateActor creates a new actor.
@@ -119,12 +124,11 @@ func (c *Client) ResumeActor(ctx context.Context, id string) (*ateapipb.ResumeAc
 	return resp, nil
 }
 
-// DeleteActor deletes the actor regardless of its current state, treating NotFound as success.
+// DeleteActor deletes the actor in any state, treating NotFound as success.
 func (c *Client) DeleteActor(ctx context.Context, id string) error {
 	client := ateapipb.NewControlClient(c.conn)
 	_, err := client.DeleteActor(ctx, &ateapipb.DeleteActorRequest{
-		Actor:    &ateapipb.ObjectRef{Atespace: c.namespace, Name: id},
-		AnyState: true,
+		Actor: &ateapipb.ObjectRef{Atespace: c.namespace, Name: id},
 	})
 	if err != nil && status.Code(err) != codes.NotFound {
 		return fmt.Errorf("error when calling Control.DeleteActor: %w", err)
@@ -132,21 +136,26 @@ func (c *Client) DeleteActor(ctx context.Context, id string) error {
 	return nil
 }
 
-// DeleteWorker deregisters worker via a control-plane update.
-func (c *Client) DeleteWorker(ctx context.Context, worker *ateapipb.ObjectRef) error {
+// DeleteActorUID deletes the actor backing id only while it is the actor with uid, so a stale read never deletes an actor created since.
+func (c *Client) DeleteActorUID(ctx context.Context, id, uid string) error {
 	client := ateapipb.NewControlClient(c.conn)
-	_, err := client.DeleteWorker(ctx, &ateapipb.DeleteWorkerRequest{Worker: worker})
+	_, err := client.DeleteActor(ctx, &ateapipb.DeleteActorRequest{
+		Actor:   &ateapipb.ObjectRef{Atespace: c.namespace, Name: id},
+		Options: &ateapipb.DeleteOptions{Uid: uid},
+	})
 	if err != nil && status.Code(err) != codes.NotFound {
-		return fmt.Errorf("error when calling Control.DeleteWorker: %w", err)
+		return fmt.Errorf("error when calling Control.DeleteActor for uid %s: %w", uid, err)
 	}
 	return nil
 }
 
-// SuspendActor suspends the actor.
+// SuspendActor suspends the actor and returns once its snapshot is durable.
+// An asynchronous suspend would leave a committed snapshot on one node until its upload ends, so a node lost then would lose it.
 func (c *Client) SuspendActor(ctx context.Context, id string) (*ateapipb.SuspendActorResponse, error) {
 	client := ateapipb.NewControlClient(c.conn)
 	resp, err := client.SuspendActor(ctx, &ateapipb.SuspendActorRequest{
-		Actor: &ateapipb.ObjectRef{Atespace: c.namespace, Name: id},
+		Actor:   &ateapipb.ObjectRef{Atespace: c.namespace, Name: id},
+		Options: &ateapipb.SuspendOptions{Mode: ateapipb.DurabilityMode_DURABILITY_MODE_SYNCHRONOUS},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("error when calling Control.SuspendActor: %w", err)

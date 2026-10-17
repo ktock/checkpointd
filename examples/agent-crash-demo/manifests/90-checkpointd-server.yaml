@@ -50,6 +50,9 @@ spec:
             - --addr=:80
             - --base-url=http://checkpointd-server.checkpointd-agent-crash-demo.svc:80
             - --substrate-ca-file=/var/run/secrets/ate-system/ca.crt
+            # atenet-router admits only clients with a pod identity certificate it allows.
+            - --substrate-router-cert-file=/var/run/secrets/atenet-router/credential-bundle.pem
+            - --substrate-router-ca-file=/var/run/secrets/atenet-router/router-ca.pem
           ports:
             - containerPort: 80
               name: http
@@ -79,10 +82,26 @@ spec:
             - name: ate-token
               mountPath: /var/run/secrets/ate-system
               readOnly: true
+            - name: atenet-router-client
+              mountPath: /var/run/secrets/atenet-router
+              readOnly: true
       volumes:
         - name: checkpointd-config
           configMap:
             name: checkpointd-config
+        - name: atenet-router-client
+          projected:
+            sources:
+              - podCertificate:
+                  signerName: podidentity.podcert.ate.dev/identity
+                  keyType: ECDSAP256
+                  credentialBundlePath: credential-bundle.pem
+              - clusterTrustBundle:
+                  signerName: servicedns.podcert.ate.dev/identity
+                  labelSelector:
+                    matchLabels:
+                      podcert.ate.dev/canarying: live
+                  path: router-ca.pem
         - name: ate-token
           projected:
             sources:

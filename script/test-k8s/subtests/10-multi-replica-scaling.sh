@@ -50,12 +50,12 @@ subtest_multi_replica_scaling() {
   port0="${fwd0%% *}"; pid0="${fwd0##* }"
   local directURL0="http://127.0.0.1:$port0/agents/agent-b/"
 
-  local a_out a_task_id a_tenant
+  local a_out a_task_id a_context
   a_out="$(a2a_cli send --immediate "$directURL0" -o json "scenario-a")" || { kill "$pid0" 2>/dev/null; fail "a2a send directly to checkpointd-server-0 failed"; }
   a_task_id="$(echo "$a_out" | jq -r '.id // empty')"
-  a_tenant="$(taskTenant "$a_out")"
+  a_context="$(taskContext "$a_out")"
   [[ -n "$a_task_id" && "$a_task_id" != "null" ]] || { kill "$pid0" 2>/dev/null; fail "a2a send directly to checkpointd-server-0 did not return a task id (output: $a_out)"; }
-  pollTaskState "$directURL0" "$a_task_id" "$a_tenant" TASK_STATE_INPUT_REQUIRED \
+  pollTaskState "$directURL0" "$a_task_id" "$a_context" TASK_STATE_INPUT_REQUIRED \
     || { kill "$pid0" 2>/dev/null; dumpAllCheckpointdServerLogs; fail "scenario A: task $a_task_id never reached TASK_STATE_INPUT_REQUIRED on checkpointd-server-0"; }
   log "  task $a_task_id started on checkpointd-server-0 and parked at InputRequired"
   kill "$pid0" 2>/dev/null; wait "$pid0" 2>/dev/null || true
@@ -65,9 +65,9 @@ subtest_multi_replica_scaling() {
   port1="${fwd1%% *}"; pid1="${fwd1##* }"
   local directURL1="http://127.0.0.1:$port1/agents/agent-b/"
 
-  a2a_cli send --immediate "$directURL1" -o json --task "$a_task_id" --tenant "$a_tenant" "hello" >/dev/null \
+  a2a_cli send --immediate "$directURL1" -o json --task "$a_task_id" "hello" >/dev/null \
     || { kill "$pid1" 2>/dev/null; dumpAllCheckpointdServerLogs; fail "scenario A: continuation explicitly targeted at checkpointd-server-1 failed"; }
-  pollTaskState "$directURL1" "$a_task_id" "$a_tenant" TASK_STATE_INPUT_REQUIRED \
+  pollTaskState "$directURL1" "$a_task_id" "$a_context" TASK_STATE_INPUT_REQUIRED \
     || { kill "$pid1" 2>/dev/null; dumpAllCheckpointdServerLogs; fail "scenario A: task $a_task_id did not correctly continue on checkpointd-server-1 (last response: $LAST_GET_OUT)"; }
   log "  task $a_task_id correctly continued on checkpointd-server-1 -- a different instance than the one that started it"
   kill "$pid1" 2>/dev/null; wait "$pid1" 2>/dev/null || true
@@ -78,7 +78,7 @@ subtest_multi_replica_scaling() {
   # *fourth*, redundant relay (e.g. double-driven from both instances at
   # once), not against agent-b's own expected turn count. Both pods are
   # still up here, so the multi-pod log scrape sees everything.
-  checkCallNotRepeated "$a_tenant" "agent-b" 3 "scenario A"
+  checkCallNotRepeated "$a_context" "agent-b" 3 "scenario A"
 
   # --- Scenario B: the owning instance is scaled in before continuation ----
 
@@ -92,12 +92,12 @@ subtest_multi_replica_scaling() {
   port1b="${fwd1b%% *}"; pid1b="${fwd1b##* }"
   local directURL1b="http://127.0.0.1:$port1b/agents/agent-b/"
 
-  local b_out b_task_id b_tenant
+  local b_out b_task_id b_context
   b_out="$(a2a_cli send --immediate "$directURL1b" -o json "scenario-b")" || { kill "$pid1b" 2>/dev/null; fail "a2a send directly to checkpointd-server-1 failed"; }
   b_task_id="$(echo "$b_out" | jq -r '.id // empty')"
-  b_tenant="$(taskTenant "$b_out")"
+  b_context="$(taskContext "$b_out")"
   [[ -n "$b_task_id" && "$b_task_id" != "null" ]] || { kill "$pid1b" 2>/dev/null; fail "a2a send directly to checkpointd-server-1 did not return a task id (output: $b_out)"; }
-  pollTaskState "$directURL1b" "$b_task_id" "$b_tenant" TASK_STATE_INPUT_REQUIRED \
+  pollTaskState "$directURL1b" "$b_task_id" "$b_context" TASK_STATE_INPUT_REQUIRED \
     || { kill "$pid1b" 2>/dev/null; dumpAllCheckpointdServerLogs; fail "scenario B: task $b_task_id never reached TASK_STATE_INPUT_REQUIRED on checkpointd-server-1"; }
   log "  task $b_task_id started on checkpointd-server-1 and parked at InputRequired"
   kill "$pid1b" 2>/dev/null; wait "$pid1b" 2>/dev/null || true
@@ -120,9 +120,9 @@ subtest_multi_replica_scaling() {
   start_port_forward
 
   log "  continuing task $b_task_id through the plain round-robin Service -- only checkpointd-server-0 remains, so this deterministically exercises a surviving instance picking up a session whose original owner no longer exists"
-  a2a_cli send --immediate "$AGENT_B_URL" -o json --task "$b_task_id" --tenant "$b_tenant" "hello" >/dev/null \
+  a2a_cli send --immediate "$AGENT_B_URL" -o json --task "$b_task_id" "hello" >/dev/null \
     || { dumpAllCheckpointdServerLogs; fail "scenario B: continuation after the owning instance was scaled in failed"; }
-  pollTaskState "$AGENT_B_URL" "$b_task_id" "$b_tenant" TASK_STATE_INPUT_REQUIRED \
+  pollTaskState "$AGENT_B_URL" "$b_task_id" "$b_context" TASK_STATE_INPUT_REQUIRED \
     || { dumpAllCheckpointdServerLogs; fail "scenario B: task $b_task_id did not correctly continue after its owning instance was scaled in (last response: $LAST_GET_OUT)"; }
   log "  task $b_task_id correctly continued on a surviving instance after checkpointd-server-1 was scaled in"
   # No relay-count check here: checkpointd-server-1's own logs -- which
@@ -136,23 +136,23 @@ subtest_multi_replica_scaling() {
   log "=== scenario C: broader scale-up/scale-down cycle with one parked and one actively-RUNNING session, reached only through svc/checkpointd-server ==="
 
   log "sending a message directly to agent-b (parks at TaskStateInputRequired, owner_pod released once paused)"
-  local c_out c_task_id c_tenant
+  local c_out c_task_id c_context
   c_out="$(a2a_cli send --immediate "$AGENT_B_URL" -o json "scenario-c")" || fail "a2a send to agent-b failed"
   c_task_id="$(echo "$c_out" | jq -r '.id // empty')"
   [[ -n "$c_task_id" && "$c_task_id" != "null" ]] || fail "a2a send to agent-b did not return a task id (output: $c_out)"
-  c_tenant="$(taskTenant "$c_out")"
-  pollTaskState "$AGENT_B_URL" "$c_task_id" "$c_tenant" TASK_STATE_INPUT_REQUIRED \
+  c_context="$(taskContext "$c_out")"
+  pollTaskState "$AGENT_B_URL" "$c_task_id" "$c_context" TASK_STATE_INPUT_REQUIRED \
     || { dumpAllCheckpointdServerLogs; fail "agent-b task $c_task_id never reached TASK_STATE_INPUT_REQUIRED (last response: $LAST_GET_OUT)"; }
   log "  task $c_task_id parked at InputRequired"
 
   log "sending a long-poll request (stays RUNNING, actively owned, until notified below)"
   local LONG_WAIT_ID="multi-replica-scaling-$(date +%s)"
-  local lp_out lp_task_id lp_tenant
+  local lp_out lp_task_id lp_context
   lp_out="$(a2a_cli send --immediate "$LONG_POLL_URL" -o json "$LONG_WAIT_ID")" || fail "a2a send to long-poll failed"
   lp_task_id="$(echo "$lp_out" | jq -r '.id // empty')"
   [[ -n "$lp_task_id" && "$lp_task_id" != "null" ]] || fail "a2a send to long-poll did not return a task id (output: $lp_out)"
-  lp_tenant="$(taskTenant "$lp_out")"
-  pollTaskNotTerminal "$LONG_POLL_URL" "$lp_task_id" "$lp_tenant" \
+  lp_context="$(taskContext "$lp_out")"
+  pollTaskNotTerminal "$LONG_POLL_URL" "$lp_task_id" "$lp_context" \
     || { dumpAllCheckpointdServerLogs; fail "long-poll task $lp_task_id never reached a non-terminal state"; }
   log "  task $lp_task_id is in progress (long-poll's own retry loop against long-wait)"
 
@@ -164,26 +164,26 @@ subtest_multi_replica_scaling() {
   log "  now at $up_replicas replicas"
 
   log "continuing agent-b's task through the round-robin Service -- may land on a different replica than the one that originally owned it"
-  a2a_cli send --immediate "$AGENT_B_URL" -o json --task "$c_task_id" --tenant "$c_tenant" "hello" >/dev/null \
+  a2a_cli send --immediate "$AGENT_B_URL" -o json --task "$c_task_id" "hello" >/dev/null \
     || { dumpAllCheckpointdServerLogs; fail "continuing agent-b's task after scale-up failed"; }
-  pollTaskState "$AGENT_B_URL" "$c_task_id" "$c_tenant" TASK_STATE_INPUT_REQUIRED \
+  pollTaskState "$AGENT_B_URL" "$c_task_id" "$c_context" TASK_STATE_INPUT_REQUIRED \
     || { dumpAllCheckpointdServerLogs; fail "agent-b task $c_task_id never returned to TaskStateInputRequired after scale-up (last response: $LAST_GET_OUT)"; }
   log "  agent-b's task correctly reattached and progressed after scale-up"
 
-  pollTaskNotTerminal "$LONG_POLL_URL" "$lp_task_id" "$lp_tenant" \
+  pollTaskNotTerminal "$LONG_POLL_URL" "$lp_task_id" "$lp_context" \
     || fail "long-poll task $lp_task_id unexpectedly left its non-terminal state during/after the scale-up"
   log "  long-poll's still-RUNNING task was undisturbed by the scale-up"
 
   log "finishing agent-b's conversation (hello -> world -> Completed) and long-poll's task, before scaling back down"
-  a2a_cli send --immediate "$AGENT_B_URL" -o json --task "$c_task_id" --tenant "$c_tenant" "world" >/dev/null \
+  a2a_cli send --immediate "$AGENT_B_URL" -o json --task "$c_task_id" "world" >/dev/null \
     || { dumpAllCheckpointdServerLogs; fail "final continuation to agent-b failed"; }
-  pollTaskState "$AGENT_B_URL" "$c_task_id" "$c_tenant" TASK_STATE_COMPLETED \
+  pollTaskState "$AGENT_B_URL" "$c_task_id" "$c_context" TASK_STATE_COMPLETED \
     || { dumpAllCheckpointdServerLogs; fail "agent-b task $c_task_id never reached TASK_STATE_COMPLETED"; }
 
   log "confirming agent-b's own in-memory received-message history is exactly [\"hello\", \"world\"] -- proves the actor that received \"hello\" earlier (before the scale-up moved this session's ownership) is the same continuously-running actor process that just received \"world\", not a freshly started one"
   local c_final_out c_history i
   for i in $(seq 1 15); do
-    c_final_out="$(a2a_cli get task "$AGENT_B_URL" "$c_task_id" --tenant "$c_tenant" -o json 2>/dev/null)" || true
+    c_final_out="$(a2a_cli get task "$AGENT_B_URL" "$c_task_id" -o json 2>/dev/null)" || true
     c_history="$(echo "$c_final_out" | jq -c '.status.message.parts[0].data.received_history // empty')"
     [[ -n "$c_history" ]] && break
     sleep 1
@@ -194,7 +194,7 @@ subtest_multi_replica_scaling() {
 
   curl -sf -X POST "http://127.0.0.1:$TESTSERVER_LOCAL_PORT/notify/$LONG_WAIT_ID" -d "notified" >/dev/null \
     || fail "failed to POST the long-poll notification"
-  pollTaskState "$LONG_POLL_URL" "$lp_task_id" "$lp_tenant" TASK_STATE_COMPLETED \
+  pollTaskState "$LONG_POLL_URL" "$lp_task_id" "$lp_context" TASK_STATE_COMPLETED \
     || { dumpAllCheckpointdServerLogs; fail "long-poll task $lp_task_id never reached TASK_STATE_COMPLETED"; }
   log "  both sessions completed while running multi-replica"
 
@@ -223,10 +223,10 @@ subtest_multi_replica_scaling() {
 
   log "confirming both scenario C sessions are still correctly resolvable after the scale-down"
   local final_c final_lp
-  final_c="$(a2a_cli get task "$AGENT_B_URL" "$c_task_id" --tenant "$c_tenant" -o json)" || fail "GetTask for agent-b after scale-down failed"
+  final_c="$(a2a_cli get task "$AGENT_B_URL" "$c_task_id" -o json)" || fail "GetTask for agent-b after scale-down failed"
   [[ "$(echo "$final_c" | jq -r '.status.state')" == "TASK_STATE_COMPLETED" ]] \
     || fail "agent-b task $c_task_id status after scale-down = '$(echo "$final_c" | jq -r '.status.state')', want TASK_STATE_COMPLETED"
-  final_lp="$(a2a_cli get task "$LONG_POLL_URL" "$lp_task_id" --tenant "$lp_tenant" -o json)" || fail "GetTask for long-poll after scale-down failed"
+  final_lp="$(a2a_cli get task "$LONG_POLL_URL" "$lp_task_id" -o json)" || fail "GetTask for long-poll after scale-down failed"
   [[ "$(echo "$final_lp" | jq -r '.status.state')" == "TASK_STATE_COMPLETED" ]] \
     || fail "long-poll task $lp_task_id status after scale-down = '$(echo "$final_lp" | jq -r '.status.state')', want TASK_STATE_COMPLETED"
   log "  both sessions survived the full scale-up-then-scale-down cycle, reachable via svc/checkpointd-server's plain round-robin throughout"
@@ -245,12 +245,12 @@ subtest_multi_replica_scaling() {
   local directURL1d="http://127.0.0.1:$port1d/agents/long-poll/"
 
   local LONG_WAIT_ID_D="multi-replica-kill-$(date +%s)"
-  local d_out d_task_id d_tenant
+  local d_out d_task_id d_context
   d_out="$(a2a_cli send --immediate "$directURL1d" -o json "$LONG_WAIT_ID_D")" || { kill "$pid1d" 2>/dev/null; fail "a2a send directly to checkpointd-server-0 failed"; }
   d_task_id="$(echo "$d_out" | jq -r '.id // empty')"
-  d_tenant="$(taskTenant "$d_out")"
+  d_context="$(taskContext "$d_out")"
   [[ -n "$d_task_id" && "$d_task_id" != "null" ]] || { kill "$pid1d" 2>/dev/null; fail "a2a send directly to checkpointd-server-0 did not return a task id (output: $d_out)"; }
-  pollTaskNotTerminal "$directURL1d" "$d_task_id" "$d_tenant" \
+  pollTaskNotTerminal "$directURL1d" "$d_task_id" "$d_context" \
     || { kill "$pid1d" 2>/dev/null; dumpAllCheckpointdServerLogs; fail "scenario D: task $d_task_id never reached a non-terminal (actively RUNNING) state on checkpointd-server-0"; }
   log "  task $d_task_id started on checkpointd-server-0 and is actively RUNNING (long-poll's own retry loop against long-wait), owner_pod = checkpointd-server-0"
   kill "$pid1d" 2>/dev/null; wait "$pid1d" 2>/dev/null || true
@@ -274,7 +274,7 @@ subtest_multi_replica_scaling() {
   start_port_forward
 
   log "  polling for task $d_task_id to recover and complete -- either checkpointd-server-0's own StatefulSet-recreated replacement (same name) self-recovers it at its own startup via resumeServerSessions, or a surviving instance's periodic salvage sweep claims it first, whichever wins the race"
-  pollTaskState "$LONG_POLL_URL" "$d_task_id" "$d_tenant" TASK_STATE_COMPLETED \
+  pollTaskState "$LONG_POLL_URL" "$d_task_id" "$d_context" TASK_STATE_COMPLETED \
     || { dumpAllCheckpointdServerLogs; fail "scenario D: task $d_task_id was never recovered and completed after checkpointd-server-0 was killed (last response: $LAST_GET_OUT)"; }
 
   # Reports which path actually won this run, without hard-asserting
@@ -282,7 +282,7 @@ subtest_multi_replica_scaling() {
   # inherently timing-dependent (see this file's own top comment).
   local recovered_via="checkpointd-server-0's own same-named replacement (self-recovery)" pod
   for pod in $(run_kubectl -n "$NS" get pods -l app=checkpointd-server -o name 2>/dev/null); do
-    if run_kubectl -n "$NS" logs "$pod" 2>/dev/null | grep -q "salvage: session $d_tenant orphaned"; then
+    if run_kubectl -n "$NS" logs "$pod" 2>/dev/null | grep -q "salvage: session $d_context orphaned"; then
       recovered_via="a surviving instance's orphan-session salvage loop"
       break
     fi

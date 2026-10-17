@@ -24,13 +24,13 @@
 subtest_crash_recovery_from_last_message() {
   log "sending a message to crash-recovery"
   local CRASH_RECOVERY_ID="crash-recovery-$(date +%s)"
-  local crash_recovery_out crash_recovery_task_id crash_recovery_tenant
+  local crash_recovery_out crash_recovery_task_id crash_recovery_context
   # --immediate: this test needs the task id back before the workflow
   # completes, to inject the worker-pod crash mid-turn.
   crash_recovery_out="$(a2a_cli send --immediate "$CRASH_RECOVERY_URL" -o json "$CRASH_RECOVERY_ID")" || fail "a2a send to crash-recovery failed"
   crash_recovery_task_id="$(echo "$crash_recovery_out" | jq -r '.id // empty')"
   [[ -n "$crash_recovery_task_id" && "$crash_recovery_task_id" != "null" ]] || fail "a2a send to crash-recovery did not return a task id (output: $crash_recovery_out)"
-  crash_recovery_tenant="$(taskTenant "$crash_recovery_out")"
+  crash_recovery_context="$(taskContext "$crash_recovery_out")"
   log "  task $crash_recovery_task_id submitted"
 
   log "  waiting for crash-recovery to call echo-agent, resume with its reply, and signal readiness via testserver (up to 180s)"
@@ -40,7 +40,7 @@ subtest_crash_recovery_from_last_message() {
   log "  crash-recovery signaled readiness -- it's now blocked waiting for its own go signal, so there's no rush -- resolving its own worker pod"
 
   local crash_recovery_worker crash_recovery_worker_ns crash_recovery_worker_pod
-  crash_recovery_worker="$(resolveWorkerPod "$CRASH_RECOVERY_URL" "$crash_recovery_task_id" "$crash_recovery_tenant" "crash-recovery")" \
+  crash_recovery_worker="$(resolveWorkerPod "$CRASH_RECOVERY_URL" "$crash_recovery_task_id" "$crash_recovery_context" "crash-recovery")" \
     || fail "could not resolve crash-recovery's own worker pod within the expected time"
   crash_recovery_worker_ns="${crash_recovery_worker%% *}"
   crash_recovery_worker_pod="${crash_recovery_worker##* }"
@@ -80,13 +80,13 @@ subtest_crash_recovery_from_last_message() {
     || fail "failed to POST the go signal to crash-recovery"
 
   log "  polling for crash-recovery's task to recover and complete"
-  pollTaskState "$CRASH_RECOVERY_URL" "$crash_recovery_task_id" "$crash_recovery_tenant" TASK_STATE_COMPLETED \
+  pollTaskState "$CRASH_RECOVERY_URL" "$crash_recovery_task_id" "$crash_recovery_context" TASK_STATE_COMPLETED \
     || { dump_checkpointd_server_logs; dump_testserver_diagnostics; dump_harness_worker_logs; fail "crash-recovery task $crash_recovery_task_id never recovered/completed after its worker pod was force-deleted (last response: $LAST_GET_OUT)"; }
 
   # Retried, since status.state can reach COMPLETED slightly before status.message settles.
   local crash_recovery_final_out crash_recovery_final_text i
   for i in $(seq 1 15); do
-    crash_recovery_final_out="$(a2a_cli get task "$CRASH_RECOVERY_URL" "$crash_recovery_task_id" --tenant "$crash_recovery_tenant" -o json 2>/dev/null)" || true
+    crash_recovery_final_out="$(a2a_cli get task "$CRASH_RECOVERY_URL" "$crash_recovery_task_id" -o json 2>/dev/null)" || true
     crash_recovery_final_text="$(echo "$crash_recovery_final_out" | jq -r '.status.message.parts[0].text // empty')"
     [[ -n "$crash_recovery_final_text" ]] && break
     sleep 1
@@ -94,7 +94,7 @@ subtest_crash_recovery_from_last_message() {
   [[ "$crash_recovery_final_text" == "echo-agent received $CRASH_RECOVERY_ID" ]] \
     || fail "crash-recovery's completed task message = '$crash_recovery_final_text', want 'echo-agent received $CRASH_RECOVERY_ID' -- recovery lost the echo-agent reply it had already resumed with"
 
-  checkCallNotRepeated "$crash_recovery_tenant" "echo-agent" 1 "crash-recovery-from-last-message"
+  checkCallNotRepeated "$crash_recovery_context" "echo-agent" 1 "crash-recovery-from-last-message"
   checkEnteredOnce "$CRASH_RECOVERY_ID" "crash-recovery-from-last-message"
 
   # Direct proof of README.md's "resumes this agent from (1) directly from

@@ -170,8 +170,8 @@ namespace: team-ns
 template: custom-template
 egress_policy:
   rules:
-    - hostnames:
-        patterns: ["llama.team-ns.svc"]
+    - http:
+        hostnames: ["llama.team-ns.svc"]
 `), &sc); err != nil {
 		t.Fatalf("yaml.Unmarshal: %v", err)
 	}
@@ -180,7 +180,7 @@ egress_policy:
 		t.Fatalf("NewHarness: %v", err)
 	}
 	rules := h.(*substrate.SubstrateHarness).EgressPolicy().GetRules()
-	if len(rules) != 1 || rules[0].GetHostnames().GetPatterns()[0] != "llama.team-ns.svc" {
+	if len(rules) != 1 || rules[0].GetHttp().GetHostnames()[0] != "llama.team-ns.svc" {
 		t.Errorf("egress policy rules = %v, want the configured rule", rules)
 	}
 }

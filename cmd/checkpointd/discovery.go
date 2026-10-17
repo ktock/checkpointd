@@ -22,14 +22,18 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/agent-substrate/substrate/pkg/proto/ateapipb"
+	"github.com/ktock/checkpointd/cmd/checkpointd/utils"
 	"github.com/ktock/checkpointd/internal/ate"
 	config "github.com/ktock/checkpointd/internal/config/checkpointd"
 	"github.com/ktock/checkpointd/internal/controller"
 	"github.com/ktock/checkpointd/internal/harness"
 	"github.com/ktock/checkpointd/internal/harness/substrate"
+	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"gopkg.in/yaml.v3"
 )
 
@@ -100,22 +104,22 @@ func agentsFromTemplates(templates []*ateapipb.ActorTemplate, endpoint string, c
 			id = tmpl.GetMetadata().GetName()
 		}
 		if id == "" {
-			log.Infof("discovery: ActorTemplate in atespace %q has no name and no %s override, skipping", tmpl.GetMetadata().GetAtespace(), checkpointdAgentIDEnv)
+			utils.Infof("discovery: ActorTemplate in atespace %q has no name and no %s override, skipping", tmpl.GetMetadata().GetAtespace(), checkpointdAgentIDEnv)
 			continue
 		}
 		if _, dup := harnesses[id]; dup {
-			log.Infof("discovery: agent %q already discovered from another ActorTemplate, skipping duplicate", id)
+			utils.Infof("discovery: agent %q already discovered from another ActorTemplate, skipping duplicate", id)
 			continue
 		}
 
 		raw := env[checkpointdAgentCardEnv]
 		if raw == "" {
-			log.Infof("discovery: agent %q has no %s, skipping (agent_card is required)", id, checkpointdAgentCardEnv)
+			utils.Infof("discovery: agent %q has no %s, skipping (agent_card is required)", id, checkpointdAgentCardEnv)
 			continue
 		}
 		card, err := parseAgentCardEnv(raw)
 		if err != nil {
-			log.Infof("discovery: agent %q: parsing %s: %v", id, checkpointdAgentCardEnv, err)
+			utils.Infof("discovery: agent %q: parsing %s: %v", id, checkpointdAgentCardEnv, err)
 			continue
 		}
 
@@ -123,28 +127,25 @@ func agentsFromTemplates(templates []*ateapipb.ActorTemplate, endpoint string, c
 		if raw, ok := env[checkpointdHarnessPortEnv]; ok {
 			p, err := strconv.Atoi(raw)
 			if err != nil || p <= 0 {
-				log.Infof("discovery: agent %q has invalid %s %q, skipping", id, checkpointdHarnessPortEnv, raw)
+				utils.Infof("discovery: agent %q has invalid %s %q, skipping", id, checkpointdHarnessPortEnv, raw)
 				continue
 			} else {
 				port = p
 			}
 		}
 
-		var egressPolicy *ateapipb.EgressPolicy
-		if raw := env[checkpointdEgressPolicyEnv]; raw != "" {
-			egressPolicy, err = ate.ParseEgressPolicy([]byte(raw))
-			if err != nil {
-				log.Infof("discovery: agent %q: parsing %s: %v", id, checkpointdEgressPolicyEnv, err)
+		var policy *ateapipb.EgressPolicy
+		if raw, ok := env[checkpointdEgressPolicyEnv]; ok && raw != "" {
+			if policy, err = ate.ParseEgressPolicy([]byte(raw)); err != nil {
+				utils.Infof("discovery: agent %q has an invalid %s: %v", id, checkpointdEgressPolicyEnv, err)
 				continue
 			}
 		}
-
-		h, err := substrate.New(id, endpoint, tmpl.GetMetadata().GetAtespace(), tmpl.GetMetadata().GetName(), port, 0, ctrlOpts)
+		h, err := substrate.NewForTemplate(id, tmpl, port, policy, endpoint, ctrlOpts)
 		if err != nil {
-			log.Infof("discovery: agent %q: building harness: %v", id, err)
+			utils.Infof("discovery: agent %q: %v", id, err)
 			continue
 		}
-		h.SetEgressPolicy(egressPolicy)
 		harnesses[id] = h
 		cards[id] = card
 	}
@@ -192,34 +193,118 @@ func (s *discoveryState) changed(ids []string) bool {
 	return !same
 }
 
-// discoverAndApply runs one discoverAgents pass and, on success, applies it.
-// live-swaps reg's harness set via Registry.Replace and stores the result in
-// cards for buildDynamicServerMux's routing. Only logs when the discovered
-// agent set differs from state's own last-seen one.
-func discoverAndApply(ctx context.Context, lister templateLister, atespace, endpoint string, ctrlOpts substrate.ControlAPIOptions, reg *controller.Registry, cards *agentCardStore, state *discoveryState) error {
-	harnesses, newCards, names, err := discoverAgents(ctx, lister, atespace, endpoint, ctrlOpts)
-	if err != nil {
-		return err
-	}
-	if err := reg.Replace(harnesses, ""); err != nil {
-		return err
-	}
-	cards.store(newCards)
+// discoverFunc finds the current agent set: each agent's harness and card, plus the names of what it looked at, for logging.
+type discoverFunc func(ctx context.Context) (map[string]harness.Harness, map[string]*config.AgentCardConfig, []string, error)
 
+// templateDiscovery discovers agents from the ActorTemplates in atespace, or in every atespace when it is empty.
+func templateDiscovery(lister templateLister, atespace, endpoint string, ctrlOpts substrate.ControlAPIOptions) discoverFunc {
+	return func(ctx context.Context) (map[string]harness.Harness, map[string]*config.AgentCardConfig, []string, error) {
+		return discoverAgents(ctx, lister, atespace, endpoint, ctrlOpts)
+	}
+}
+
+// discoveryChain keeps the agent set current by running every registered discovery, both periodically and on demand.
+// checkpointd creates it at startup and registers the discoveries its flags select.
+type discoveryChain struct {
+	discoveries []discoverFunc
+	reg         *controller.Registry
+	// cards holds the cards of the agents the last pass found.
+	cards *agentCardStore
+
+	mu    sync.Mutex
+	state discoveryState
+	// passes counts finished passes.
+	passes atomic.Uint64
+}
+
+// newDiscoveryChain creates a chain with no discoveries, which applies each pass to reg.
+func newDiscoveryChain(reg *controller.Registry) *discoveryChain {
+	d := &discoveryChain{reg: reg, cards: newAgentCardStore(nil)}
+	d.cards.rediscover = d.refresh
+	return d
+}
+
+// register adds discover to the discoveries each pass runs.
+func (d *discoveryChain) register(discover discoverFunc) {
+	d.discoveries = append(d.discoveries, discover)
+}
+
+// empty reports whether no discovery is registered, in which case the agents come from the config file.
+func (d *discoveryChain) empty() bool {
+	return len(d.discoveries) == 0
+}
+
+// pass runs one discovery pass.
+func (d *discoveryChain) pass(ctx context.Context) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	defer d.passes.Add(1)
+	return d.apply(ctx)
+}
+
+// refresh returns once a pass that started after the call has finished, so concurrent callers share one pass.
+func (d *discoveryChain) refresh(ctx context.Context) error {
+	// A pass already running at the call finishes as seen+1, and may have looked before what the caller wants found existed.
+	seen := d.passes.Load()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	// Passes run one at a time, so the pass that finished as seen+2 started after the call, and the caller can share it.
+	if d.passes.Load() >= seen+2 {
+		return nil
+	}
+	defer d.passes.Add(1)
+	return d.apply(ctx)
+}
+
+// apply runs every discovery and replaces the agent set with what they found together.
+// A failed discovery keeps the previous agent set, and an agent ID found twice keeps the first discovery's agent.
+// It only logs when the discovered agent set differs from the last one.
+func (d *discoveryChain) apply(ctx context.Context) error {
+	harnesses := make(map[string]harness.Harness)
+	cards := make(map[string]*config.AgentCardConfig)
+	var names []string
+	for _, discover := range d.discoveries {
+		found, foundCards, looked, err := discover(ctx)
+		if err != nil {
+			return err
+		}
+		names = append(names, looked...)
+		for id, h := range found {
+			if _, dup := harnesses[id]; dup {
+				utils.Infof("discovery: agent %q already discovered by another discovery, skipping duplicate", id)
+				continue
+			}
+			harnesses[id] = h
+		}
+		for id, card := range foundCards {
+			if _, dup := cards[id]; !dup {
+				cards[id] = card
+			}
+		}
+	}
+	if err := d.reg.Replace(harnesses, ""); err != nil {
+		return err
+	}
+	d.cards.store(cards)
+
+	// A harness of one of an agent's revisions is no agent of its own.
 	agentIDs := make([]string, 0, len(harnesses))
 	for id := range harnesses {
-		agentIDs = append(agentIDs, id)
+		if !strings.Contains(id, "@") {
+			agentIDs = append(agentIDs, id)
+		}
 	}
 	sort.Strings(agentIDs)
 
-	if state.changed(agentIDs) {
-		log.Infof("discovery: the Control API reported %d ActorTemplate(s): %v", len(names), names)
-		log.Infof("discovery: found %d agent(s): %v", len(agentIDs), agentIDs)
+	if d.state.changed(agentIDs) {
+		utils.Infof("discovery: looked at %d candidate(s): %v", len(names), names)
+		utils.Infof("discovery: found %d agent(s): %v", len(agentIDs), agentIDs)
 	}
 	return nil
 }
 
-func runDiscoveryLoop(ctx context.Context, lister templateLister, atespace, endpoint string, ctrlOpts substrate.ControlAPIOptions, reg *controller.Registry, cards *agentCardStore, interval time.Duration, state *discoveryState) {
+// run runs a pass every interval until ctx ends.
+func (d *discoveryChain) run(ctx context.Context, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -227,8 +312,8 @@ func runDiscoveryLoop(ctx context.Context, lister templateLister, atespace, endp
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if err := discoverAndApply(ctx, lister, atespace, endpoint, ctrlOpts, reg, cards, state); err != nil {
-				log.Infof("discovery: %v, keeping previous agent set", err)
+			if err := d.pass(ctx); err != nil {
+				utils.Infof("discovery: %v, keeping previous agent set", err)
 			}
 		}
 	}

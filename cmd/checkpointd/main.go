@@ -16,12 +16,13 @@
 package main
 
 import (
+	"github.com/ktock/checkpointd/cmd/checkpointd/utils"
 	"github.com/spf13/cobra"
 )
 
 func main() {
 	if err := rootCmd.Execute(); err != nil {
-		log.Fatalf("%v", err)
+		utils.Fatalf("%v", err)
 	}
 }
 

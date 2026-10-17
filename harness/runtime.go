@@ -29,8 +29,10 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aclient"
 	"github.com/google/uuid"
+	internalharness "github.com/ktock/checkpointd/internal/harness"
 	"github.com/ktock/checkpointd/internal/hop"
 	"github.com/ktock/checkpointd/proto"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -45,7 +47,13 @@ type storedHistory struct {
 	messages []*a2a.Message
 	// task is whichever prior hop most recently carried a real Task-shaped
 	// claim, nil if none ever did.
-	task     *a2a.Task
+	task *a2a.Task
+}
+
+// startsTask reports whether env, an input from checkpointd, starts a task other than the one history holds.
+// A context's next task has no stored task, as in a2a-go, so the earlier tasks' history is not its own.
+func startsTask(env *hop.Envelope, history storedHistory) bool {
+	return env.TaskID != "" && (history.task == nil || history.task.ID != env.TaskID)
 }
 
 // callContext bundles what one invocation needs to build a client on demand.
@@ -105,7 +113,7 @@ type pendingCall struct {
 	// replyCh delivers its eventual repl
 	replyCh chan *hop.Envelope // buffered, capacity 1
 	// inv is the invocation waiting on it
-	inv     *invocation
+	inv *invocation
 }
 
 // roundResult lets a redelivered message share an already-in-flight round's own output.
@@ -139,11 +147,14 @@ func (rt *actorRuntime) verifyActor(conversationID string) error {
 }
 
 // Connect drives one turn.
-func (rt *actorRuntime) Connect(stream proto.HarnessService_ConnectServer) error {
-	req, err := stream.Recv()
+func (rt *actorRuntime) Connect(rawStream proto.HarnessService_ConnectServer) error {
+	req, err := rawStream.Recv()
 	if err != nil {
 		return err
 	}
+	stream := &internalharness.HeartbeatStream{HarnessService_ConnectServer: rawStream}
+	stop := stream.Start(req.GetConversationId())
+	defer stop()
 	convID := req.GetConversationId()
 	if err := rt.verifyActor(convID); err != nil {
 		return err
@@ -205,6 +216,9 @@ func (rt *actorRuntime) Connect(stream proto.HarnessService_ConnectServer) error
 			// delivered to this actor (the external caller's own
 			// bootstrap/continuation, or another agent's own fresh call
 			// into this one).
+			if startsTask(env, history) {
+				history = storedHistory{}
+			}
 			var msg *a2a.Message
 			switch {
 			case env.Data.Task != nil:
@@ -216,6 +230,9 @@ func (rt *actorRuntime) Connect(stream proto.HarnessService_ConnectServer) error
 			}
 			history.messages = append(history.messages, msg)
 		}
+	}
+	if !current.Reply && startsTask(current, history) {
+		history = storedHistory{}
 	}
 
 	var output *hop.Envelope
@@ -230,12 +247,12 @@ func (rt *actorRuntime) Connect(stream proto.HarnessService_ConnectServer) error
 
 	if duplicate {
 		if dupErr != nil {
-			return dupErr
+			return turnError(dupErr)
 		}
 	} else {
 		env, err := rt.routeOrAwait(agentID, current, history)
 		if err != nil {
-			return err
+			return turnError(err)
 		}
 		output = env
 	}
@@ -380,6 +397,10 @@ func ensureTaskID(rt *actorRuntime, current *hop.Envelope, data *hop.Data) {
 	if data.Task == nil || data.Task.ID != "" {
 		return
 	}
+	if current.TaskID != "" {
+		data.Task.ID = current.TaskID
+		return
+	}
 	if id := currentTaskID(current.Data); id != "" {
 		data.Task.ID = id
 		return
@@ -433,9 +454,9 @@ func runInvocation(inv *invocation, fn invocationFunc, cc *callContext, current 
 	ensureContextID(cc.rt, current, data)
 	// StepID is stamped by Connect, not here.
 	env := &hop.Envelope{
-		From: cc.agentID,
-		To: current.From,
-		Data: *data,
+		From:  cc.agentID,
+		To:    current.From,
+		Data:  *data,
 		Reply: true,
 		// Carries current's own correlation token forward, so whoever's
 		// waiting on this call recognizes the reply.
@@ -615,4 +636,17 @@ func textStep(text string) *proto.Step {
 			},
 		},
 	}
+}
+
+// turnError returns err as the error Connect reports for a turn, marking an answer a2a doesn't allow with hop.InvalidAgentResponseReason.
+// The mark survives the gRPC stream, so checkpointd tells such an answer, which retrying can't fix, from a failure worth retrying.
+func turnError(err error) error {
+	if !errors.Is(err, a2a.ErrInvalidAgentResponse) {
+		return err
+	}
+	st := status.New(codes.FailedPrecondition, err.Error())
+	if marked, detailErr := st.WithDetails(&errdetails.ErrorInfo{Reason: hop.InvalidAgentResponseReason, Domain: "checkpointd"}); detailErr == nil {
+		st = marked
+	}
+	return st.Err()
 }

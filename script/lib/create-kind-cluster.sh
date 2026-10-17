@@ -147,6 +147,14 @@ runtimeConfig:
 networking:
   ipFamily: ${IP_FAMILY}
 EOF
+# Pulling images in parallel keeps the install's many third-party images from queuing behind one another, as Substrate's own script does.
+cat <<EOF >> "${kind_config}"
+kubeadmConfigPatches:
+- |
+  kind: KubeletConfiguration
+  serializeImagePulls: false
+  maxParallelImagePulls: 4
+EOF
 
 echo "Deleting existing kind cluster '${KIND_CLUSTER_NAME}' if it exists..." >&2
 run_kind delete cluster --name "${KIND_CLUSTER_NAME}" || true

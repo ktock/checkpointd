@@ -33,6 +33,11 @@ class HarnessServiceStub(object):
                 request_serializer=proto_dot_ax__pb2.HarnessRequest.SerializeToString,
                 response_deserializer=proto_dot_ax__pb2.HarnessResponse.FromString,
                 )
+        self.ClaimIncarnation = channel.unary_unary(
+                '/ax.HarnessService/ClaimIncarnation',
+                request_serializer=proto_dot_ax__pb2.ClaimIncarnationRequest.SerializeToString,
+                response_deserializer=proto_dot_ax__pb2.ClaimIncarnationResponse.FromString,
+                )
 
 
 class HarnessServiceServicer(object):
@@ -48,6 +53,17 @@ class HarnessServiceServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def ClaimIncarnation(self, request, context):
+        """ClaimIncarnation makes a process that holds no incarnation token adopt
+        the given one, and returns the token the process holds either way.
+        checkpointd issues every token, and a process keeps its token only in
+        memory, so a resumed process holding the token of the last checkpoint
+        proves that its memory came back with it.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_HarnessServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -55,6 +71,11 @@ def add_HarnessServiceServicer_to_server(servicer, server):
                     servicer.Connect,
                     request_deserializer=proto_dot_ax__pb2.HarnessRequest.FromString,
                     response_serializer=proto_dot_ax__pb2.HarnessResponse.SerializeToString,
+            ),
+            'ClaimIncarnation': grpc.unary_unary_rpc_method_handler(
+                    servicer.ClaimIncarnation,
+                    request_deserializer=proto_dot_ax__pb2.ClaimIncarnationRequest.FromString,
+                    response_serializer=proto_dot_ax__pb2.ClaimIncarnationResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -80,6 +101,23 @@ class HarnessService(object):
         return grpc.experimental.stream_stream(request_iterator, target, '/ax.HarnessService/Connect',
             proto_dot_ax__pb2.HarnessRequest.SerializeToString,
             proto_dot_ax__pb2.HarnessResponse.FromString,
+            options, channel_credentials,
+            insecure, call_credentials, compression, wait_for_ready, timeout, metadata)
+
+    @staticmethod
+    def ClaimIncarnation(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(request, target, '/ax.HarnessService/ClaimIncarnation',
+            proto_dot_ax__pb2.ClaimIncarnationRequest.SerializeToString,
+            proto_dot_ax__pb2.ClaimIncarnationResponse.FromString,
             options, channel_credentials,
             insecure, call_credentials, compression, wait_for_ready, timeout, metadata)
 

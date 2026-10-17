@@ -25,14 +25,15 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/agent-substrate/substrate/pkg/proto/ateapipb"
 	"github.com/ktock/checkpointd/internal/harness"
 	"github.com/ktock/checkpointd/proto"
+	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/health"
 	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
+	protolib "google.golang.org/protobuf/proto"
 )
 
 // MockControlServer is an in-process ateapipb.ControlServer that records the
@@ -47,6 +48,7 @@ type MockControlServer struct {
 	resumeCalls       []string
 	suspendCalls      []string
 	deleteCalls       []string
+	deleteUIDs        []string
 	deleteWorkerCalls []string
 	getCalls          []string
 	revertCalls       []string
@@ -55,10 +57,10 @@ type MockControlServer struct {
 	EgressPolicyErr  error  // returned from CreateActorEgressPolicy when non-nil
 	ResumeErr        error  // returned from ResumeActor when non-nil
 	RevertErr        error  // returned from RevertActor when non-nil
-	ResumeIP         string // WorkerAssignment.WorkerPodIp returned from ResumeActor
+	ResumeIP         string // WorkerAssignment.WorkerPodIps returned from ResumeActor
 	ResumeWorkerName string // WorkerAssignment.Worker.Name returned from ResumeActor, if set
 	// PostRecoveryResumeIP, once set, is returned as
-	// WorkerAssignment.WorkerPodIp once DeleteWorker has been called at
+	// WorkerAssignment.WorkerPodIps once DeleteWorker has been called at
 	// least once, standing in for a force-recovered actor landing on a
 	// different, healthy worker.
 	PostRecoveryResumeIP string
@@ -66,9 +68,12 @@ type MockControlServer struct {
 	SuspendErr           error // returned from SuspendActor when non-nil
 
 	// SuspendSucceedsWithoutAdvancing simulates SuspendActor reporting
-	// success and moving the actor to SUSPENDED without its external snapshot
+	// success and moving the actor to SUSPENDED without its snapshot
 	// actually advancing.
 	SuspendSucceedsWithoutAdvancing bool
+	// SuspendFidelity, when set, is the fidelity SuspendActor records instead of MEMORY.
+	SuspendFidelity ateapipb.SnapshotFidelity
+	suspendModes    []ateapipb.DurabilityMode
 
 	// Templates is what ListActorTemplates serves.
 	Templates []*ateapipb.ActorTemplate
@@ -76,9 +81,19 @@ type MockControlServer struct {
 	TemplatePageSize int
 	listedAtespaces  []string
 
-	// egressPolicies holds each actor's policy and sequence records the order of policy creations and resumes.
+	// egressPolicies holds each actor's policy and sequence records the order of policy writes and resumes.
 	egressPolicies map[string]*ateapipb.EgressPolicy
-	sequence       []string
+	// egressVersions holds the version each actor's policy is at, which an update must name.
+	egressVersions map[string]int64
+	egressUpdates  int
+	// EgressUpdateConflicts makes that many updates fail as if another writer changed the policy first.
+	EgressUpdateConflicts int
+	// StaleEgressReads makes that many GetActorEgressPolicy calls serve the policy's previous version, as a stale read would.
+	StaleEgressReads int
+	// egressPrevious holds each actor's policy before its last write, with its version.
+	egressPrevious        map[string]*ateapipb.EgressPolicy
+	egressPreviousVersion map[string]int64
+	sequence              []string
 
 	// actors backs the actor RPCs below; only populated by tests that call the
 	// SetXxx helpers.
@@ -95,7 +110,8 @@ func (f *MockControlServer) setActor(name string, state ateapipb.ActorState, sna
 	}
 	st := &ateapipb.ActorStatus{State: state}
 	if snapshotURI != "" {
-		st.ExternalSnapshot = &ateapipb.ExternalSnapshot{SnapshotUri: snapshotURI}
+		st.Snapshots = []*ateapipb.Snapshot{f.newSnapshot(snapshotURI, 1, ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY)}
+		st.LastAssignedGeneration = 1
 	}
 	if workerName != "" {
 		st.WorkerAssignment = &ateapipb.WorkerAssignment{Worker: &ateapipb.ObjectRef{Name: workerName}}
@@ -116,12 +132,37 @@ func (f *MockControlServer) SetReverting(name, snapshotURI string) {
 	f.setActor(name, ateapipb.ActorState_ACTOR_STATE_REVERTING, snapshotURI, "")
 }
 
-// ExternalSnapshotURI returns name's currently-tracked external snapshot URI,
-// or "" if it has none.
-func (f *MockControlServer) ExternalSnapshotURI(name string) string {
+// newSnapshot returns an actor-owned snapshot with uuid, generation and fidelity, whose durable copy is completed.
+func (f *MockControlServer) newSnapshot(uuid string, generation int32, fidelity ateapipb.SnapshotFidelity) *ateapipb.Snapshot {
+	return &ateapipb.Snapshot{
+		Uuid: uuid, Generation: generation, Owner: ateapipb.SnapshotOwner_SNAPSHOT_OWNER_ACTOR, Fidelity: fidelity,
+		DurableSnapshot: &ateapipb.SnapshotStorage{State: ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED},
+	}
+}
+
+// latestSnapshot returns the newest snapshot of status, or nil if it has none.
+func latestSnapshot(status *ateapipb.ActorStatus) *ateapipb.Snapshot {
+	var latest *ateapipb.Snapshot
+	for _, s := range status.GetSnapshots() {
+		if latest == nil || s.GetGeneration() > latest.GetGeneration() {
+			latest = s
+		}
+	}
+	return latest
+}
+
+// SnapshotID returns the UUID of name's newest snapshot, or "" if it has none.
+func (f *MockControlServer) SnapshotID(name string) string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.actors[name].GetStatus().GetExternalSnapshot().GetSnapshotUri()
+	return latestSnapshot(f.actors[name].GetStatus()).GetUuid()
+}
+
+// SuspendModes returns the durability mode of every SuspendActor call so far.
+func (f *MockControlServer) SuspendModes() []ateapipb.DurabilityMode {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]ateapipb.DurabilityMode(nil), f.suspendModes...)
 }
 
 // ActorState returns name's currently-tracked state.
@@ -151,10 +192,9 @@ func (f *MockControlServer) SetResuming(name, snapshotURI string) {
 	f.setActor(name, ateapipb.ActorState_ACTOR_STATE_RESUMING, snapshotURI, "")
 }
 
-// SetPausing marks name as ACTOR_STATE_PAUSING, a state resumeActor's own
-// switch doesn't specially recognize, so it reports a plain retryable error.
-func (f *MockControlServer) SetPausing(name, snapshotURI string) {
-	f.setActor(name, ateapipb.ActorState_ACTOR_STATE_PAUSING, snapshotURI, "")
+// SetUnspecified marks name with no state, which resumeActor's own switch doesn't recognize, so it reports a plain retryable error.
+func (f *MockControlServer) SetUnspecified(name, snapshotURI string) {
+	f.setActor(name, ateapipb.ActorState_ACTOR_STATE_UNSPECIFIED, snapshotURI, "")
 }
 
 // SetRunning marks name as ACTOR_STATE_RUNNING, standing in for an actor that
@@ -217,9 +257,10 @@ func (f *MockControlServer) ResumeActor(_ context.Context, req *ateapipb.ResumeA
 	f.sequence = append(f.sequence, "resume:"+name)
 	state := f.actors[name].GetStatus().GetState()
 	// Carried into the response below like the real Control API does.
-	externalSnapshot := f.actors[name].GetStatus().GetExternalSnapshot()
+	snapshots := f.actors[name].GetStatus().GetSnapshots()
+	lastGeneration := f.actors[name].GetStatus().GetLastAssignedGeneration()
 	resumeIP := f.ResumeIP
-	if f.PostRecoveryResumeIP != "" && len(f.deleteWorkerCalls) > 0 {
+	if f.PostRecoveryResumeIP != "" && (len(f.deleteWorkerCalls) > 0 || len(f.revertCalls) > 0) {
 		resumeIP = f.PostRecoveryResumeIP
 	}
 	var worker *ateapipb.ObjectRef
@@ -231,13 +272,13 @@ func (f *MockControlServer) ResumeActor(_ context.Context, req *ateapipb.ResumeA
 		return nil, f.ResumeErr
 	}
 	// Mirrors the real Control API: FailedPrecondition for any state other than
-	// SUSPENDED, PAUSED, or an already RESUMING/RUNNING actor.
+	// SUSPENDED, or an already RESUMING/RUNNING actor.
 	switch state {
 	case ateapipb.ActorState_ACTOR_STATE_CRASHED,
 		ateapipb.ActorState_ACTOR_STATE_SUSPENDING,
 		ateapipb.ActorState_ACTOR_STATE_DELETING,
 		ateapipb.ActorState_ACTOR_STATE_REVERTING:
-		return nil, status.Errorf(codes.FailedPrecondition, "actor %s is %s, want SUSPENDED or PAUSED", name, state)
+		return nil, status.Errorf(codes.FailedPrecondition, "actor %s is %s, want SUSPENDED", name, state)
 	}
 	if f.ResumeNilActor {
 		return &ateapipb.ResumeActorResponse{}, nil
@@ -245,9 +286,10 @@ func (f *MockControlServer) ResumeActor(_ context.Context, req *ateapipb.ResumeA
 	respActor := &ateapipb.Actor{
 		Metadata: &ateapipb.ResourceMetadata{Name: name},
 		Status: &ateapipb.ActorStatus{
-			State:            ateapipb.ActorState_ACTOR_STATE_RUNNING,
-			WorkerAssignment: &ateapipb.WorkerAssignment{WorkerPodIp: resumeIP, Worker: worker},
-			ExternalSnapshot: externalSnapshot,
+			State:                  ateapipb.ActorState_ACTOR_STATE_RUNNING,
+			WorkerAssignment:       &ateapipb.WorkerAssignment{WorkerPodIps: []string{resumeIP}, Worker: worker},
+			Snapshots:              snapshots,
+			LastAssignedGeneration: lastGeneration,
 		},
 	}
 	f.mu.Lock()
@@ -264,9 +306,9 @@ func (f *MockControlServer) ResumeActor(_ context.Context, req *ateapipb.ResumeA
 	return &ateapipb.ResumeActorResponse{Actor: respActor}, nil
 }
 
-// RevertActor mirrors the real Control API: it accepts RUNNING, PAUSED,
-// CRASHED, or an interrupted REVERTING actor, and returns it to SUSPENDED with
-// no worker and its external snapshot untouched.
+// RevertActor mirrors the real Control API: it accepts RUNNING, CRASHED, or
+// an interrupted REVERTING actor, and returns it to SUSPENDED with no worker
+// and its snapshots untouched.
 func (f *MockControlServer) RevertActor(_ context.Context, req *ateapipb.RevertActorRequest) (*ateapipb.RevertActorResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -281,7 +323,6 @@ func (f *MockControlServer) RevertActor(_ context.Context, req *ateapipb.RevertA
 	}
 	switch state := actor.GetStatus().GetState(); state {
 	case ateapipb.ActorState_ACTOR_STATE_RUNNING,
-		ateapipb.ActorState_ACTOR_STATE_PAUSED,
 		ateapipb.ActorState_ACTOR_STATE_CRASHED,
 		ateapipb.ActorState_ACTOR_STATE_REVERTING:
 	default:
@@ -297,6 +338,11 @@ func (f *MockControlServer) DeleteActor(_ context.Context, req *ateapipb.DeleteA
 	defer f.mu.Unlock()
 	name := req.GetActor().GetName()
 	f.deleteCalls = append(f.deleteCalls, name)
+	f.deleteUIDs = append(f.deleteUIDs, req.GetOptions().GetUid())
+	// A UID precondition refuses another actor under the name, as the real Control API does.
+	if actor, ok := f.actors[name]; ok && req.GetOptions().GetUid() != "" && actor.GetMetadata().GetUid() != req.GetOptions().GetUid() {
+		return nil, status.Errorf(codes.Aborted, "actor %s does not have uid %s", name, req.GetOptions().GetUid())
+	}
 	// Fails while the actor still carries a worker assignment, mirroring
 	// the real Control API, until DeleteWorker clears it.
 	if actor, ok := f.actors[name]; ok && actor.GetStatus().GetWorkerAssignment() != nil {
@@ -335,21 +381,34 @@ func (f *MockControlServer) SuspendActor(_ context.Context, req *ateapipb.Suspen
 		// in for a checkpoint that never completes.
 		return nil, f.SuspendErr
 	}
-	// A genuinely successful checkpoint always mints a fresh external snapshot,
-	// like the real Control API does. SuspendSucceedsWithoutAdvancing
-	// simulates a checkpoint that moves the actor to SUSPENDED without one.
-	snapshot := &ateapipb.ExternalSnapshot{SnapshotUri: fmt.Sprintf("mock-snapshot-%d", len(f.suspendCalls))}
-	if actor, ok := f.actors[name]; ok {
-		if f.SuspendSucceedsWithoutAdvancing {
-			actor.Status = &ateapipb.ActorStatus{State: ateapipb.ActorState_ACTOR_STATE_SUSPENDED, ExternalSnapshot: actor.GetStatus().GetExternalSnapshot()}
-			snapshot = actor.Status.ExternalSnapshot
-		} else {
-			actor.Status = &ateapipb.ActorStatus{State: ateapipb.ActorState_ACTOR_STATE_SUSPENDED, ExternalSnapshot: snapshot}
-		}
+	f.suspendModes = append(f.suspendModes, req.GetOptions().GetMode())
+	// A genuinely successful checkpoint always mints a fresh snapshot of the
+	// next generation, which replaces the older ones, like the real Control API
+	// does. SuspendSucceedsWithoutAdvancing simulates a checkpoint that moves
+	// the actor to SUSPENDED without one.
+	fidelity := ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY
+	if f.SuspendFidelity != ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_UNSPECIFIED {
+		fidelity = f.SuspendFidelity
+	}
+	actor, ok := f.actors[name]
+	if !ok {
+		actor = &ateapipb.Actor{Metadata: &ateapipb.ResourceMetadata{Name: name}}
+	}
+	st := &ateapipb.ActorStatus{
+		State:                  ateapipb.ActorState_ACTOR_STATE_SUSPENDED,
+		Snapshots:              actor.GetStatus().GetSnapshots(),
+		LastAssignedGeneration: actor.GetStatus().GetLastAssignedGeneration(),
+	}
+	if !f.SuspendSucceedsWithoutAdvancing {
+		st.LastAssignedGeneration++
+		st.Snapshots = []*ateapipb.Snapshot{f.newSnapshot(fmt.Sprintf("mock-snapshot-%d", len(f.suspendCalls)), st.LastAssignedGeneration, fidelity)}
+	}
+	if ok {
+		actor.Status = st
 	}
 	f.mu.Unlock()
 	return &ateapipb.SuspendActorResponse{
-		Actor: &ateapipb.Actor{Metadata: &ateapipb.ResourceMetadata{Name: name}, Status: &ateapipb.ActorStatus{ExternalSnapshot: snapshot}},
+		Actor: &ateapipb.Actor{Metadata: &ateapipb.ResourceMetadata{Name: name}, Status: st},
 	}, nil
 }
 
@@ -367,9 +426,68 @@ func (f *MockControlServer) CreateActorEgressPolicy(_ context.Context, req *atea
 	}
 	if f.egressPolicies == nil {
 		f.egressPolicies = make(map[string]*ateapipb.EgressPolicy)
+		f.egressVersions = make(map[string]int64)
 	}
 	f.egressPolicies[name] = req.GetEgressPolicy()
+	f.egressVersions[name] = 1
 	return req.GetEgressPolicy(), nil
+}
+
+// GetActorEgressPolicy serves the actor's policy with the version an update must name.
+func (f *MockControlServer) GetActorEgressPolicy(_ context.Context, req *ateapipb.GetActorEgressPolicyRequest) (*ateapipb.EgressPolicy, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	name := req.GetActor().GetName()
+	if f.EgressPolicyErr != nil {
+		return nil, f.EgressPolicyErr
+	}
+	policy, ok := f.egressPolicies[name]
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "actor %s has no egress policy", name)
+	}
+	version := f.egressVersions[name]
+	if previous, ok := f.egressPrevious[name]; ok && f.StaleEgressReads > 0 {
+		f.StaleEgressReads--
+		policy, version = previous, f.egressPreviousVersion[name]
+	}
+	served := protolib.Clone(policy).(*ateapipb.EgressPolicy)
+	served.Metadata = &ateapipb.ResourceMetadata{Atespace: policy.GetMetadata().GetAtespace(), Name: policy.GetMetadata().GetName(), Version: version}
+	return served, nil
+}
+
+// UpdateActorEgressPolicy replaces the actor's policy when the update names its current version, and aborts otherwise like the real Control API.
+func (f *MockControlServer) UpdateActorEgressPolicy(_ context.Context, req *ateapipb.UpdateActorEgressPolicyRequest) (*ateapipb.EgressPolicy, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	name := req.GetActor().GetName()
+	f.sequence = append(f.sequence, "egress-policy:"+name)
+	if f.EgressUpdateConflicts > 0 {
+		f.EgressUpdateConflicts--
+		f.egressVersions[name]++
+		return nil, status.Errorf(codes.Aborted, "egress policy for actor %s changed", name)
+	}
+	if _, ok := f.egressPolicies[name]; !ok {
+		return nil, status.Errorf(codes.NotFound, "actor %s has no egress policy", name)
+	}
+	if req.GetEgressPolicy().GetMetadata().GetVersion() != f.egressVersions[name] {
+		return nil, status.Errorf(codes.Aborted, "egress policy for actor %s is at another version", name)
+	}
+	if f.egressPrevious == nil {
+		f.egressPrevious = make(map[string]*ateapipb.EgressPolicy)
+		f.egressPreviousVersion = make(map[string]int64)
+	}
+	f.egressPrevious[name], f.egressPreviousVersion[name] = f.egressPolicies[name], f.egressVersions[name]
+	f.egressPolicies[name] = req.GetEgressPolicy()
+	f.egressVersions[name]++
+	f.egressUpdates++
+	return req.GetEgressPolicy(), nil
+}
+
+// EgressPolicyUpdates returns how many egress policy updates succeeded.
+func (f *MockControlServer) EgressPolicyUpdates() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.egressUpdates
 }
 
 // EgressPolicyOf returns the policy stored for the actor name, or nil if it has none.
@@ -398,7 +516,7 @@ func (f *MockControlServer) ListActorTemplates(_ context.Context, req *ateapipb.
 		}
 	}
 	start := 0
-	if tok := req.GetPageToken(); tok != "" {
+	if tok := req.GetOptions().GetPageToken(); tok != "" {
 		if _, err := fmt.Sscanf(tok, "%d", &start); err != nil || start < 0 || start > len(matching) {
 			return nil, status.Errorf(codes.InvalidArgument, "bad page token %q", tok)
 		}
@@ -438,6 +556,22 @@ func (f *MockControlServer) CrashRecoveryCalls() (get, del, revert []string) {
 		append([]string(nil), f.revertCalls...)
 }
 
+// DeleteUIDs returns a copy of the UID precondition of every recorded DeleteActor call, empty for one without.
+func (f *MockControlServer) DeleteUIDs() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.deleteUIDs...)
+}
+
+// SetActorUID gives the recorded actor name the UID uid.
+func (f *MockControlServer) SetActorUID(name, uid string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if actor, ok := f.actors[name]; ok {
+		actor.Metadata.Uid = uid
+	}
+}
+
 // DeleteWorkerCalls returns a copy of the recorded DeleteWorker call list.
 func (f *MockControlServer) DeleteWorkerCalls() []string {
 	f.mu.Lock()
@@ -469,6 +603,37 @@ type MockHarnessServer struct {
 	gotHarnessID   string
 	gotAgentConfig []byte
 	gotInputs      []string
+	// incarnation is the token the simulated process holds in memory.
+	incarnation string
+}
+
+// ClaimIncarnation adopts token when the simulated process holds none, and returns the token it holds.
+func (s *MockHarnessServer) ClaimIncarnation(_ context.Context, req *proto.ClaimIncarnationRequest) (*proto.ClaimIncarnationResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.incarnation == "" {
+		s.incarnation = req.GetToken()
+	}
+	return &proto.ClaimIncarnationResponse{Token: s.incarnation}, nil
+}
+
+// Incarnation returns the token the simulated process holds.
+func (s *MockHarnessServer) Incarnation() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.incarnation
+}
+
+// Reboot simulates a fresh boot of the process, which loses its token.
+func (s *MockHarnessServer) Reboot() {
+	s.HoldIncarnation("")
+}
+
+// HoldIncarnation makes the simulated process hold token, as a process restored from another snapshot would.
+func (s *MockHarnessServer) HoldIncarnation(token string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.incarnation = token
 }
 
 func (s *MockHarnessServer) Connect(stream proto.HarnessService_ConnectServer) error {

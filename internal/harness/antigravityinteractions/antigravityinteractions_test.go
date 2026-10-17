@@ -25,6 +25,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/ktock/checkpointd/internal/harness"
 	"github.com/ktock/checkpointd/internal/harness/harnesstest"
 	"golang.org/x/oauth2"
 )
@@ -107,7 +108,7 @@ func newTestHarness(t *testing.T, fake *fakeInteractions, stateDir string) *Anti
 func runOneTurn(t *testing.T, h *AntigravityInteractionsHarness, conversationID, prompt string) {
 	t.Helper()
 	ctx := context.Background()
-	exec, err := h.Start(ctx, conversationID, nil)
+	exec, err := h.Start(ctx, conversationID, nil, harness.ResumePoint{})
 	if err != nil {
 		t.Fatalf("Start(%q): %v", conversationID, err)
 	}

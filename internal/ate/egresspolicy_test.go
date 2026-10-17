@@ -19,16 +19,17 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/agent-substrate/substrate/pkg/proto/ateapipb"
 	"github.com/ktock/checkpointd/internal/harness/harnesstest"
+	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
 )
 
 const yamlPolicy = `
 rules:
-  - hostnames:
-      patterns: ["testserver.ns.svc", "*.example.com"]
+  - http:
+      hostnames: ["testserver.ns.svc", "*.example.com"]
 `
 
 func TestParseEgressPolicy_YAML(t *testing.T) {
@@ -36,19 +37,19 @@ func TestParseEgressPolicy_YAML(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseEgressPolicy: %v", err)
 	}
-	rule := p.GetRules()[0].GetHostnames()
-	if len(rule.GetPatterns()) != 2 || rule.GetPatterns()[1] != "*.example.com" {
+	rule := p.GetRules()[0].GetHttp()
+	if len(rule.GetHostnames()) != 2 || rule.GetHostnames()[1] != "*.example.com" {
 		t.Errorf("rule = %v, want the two hostname patterns", rule)
 	}
 }
 
 func TestParseEgressPolicy_JSON(t *testing.T) {
-	p, err := ParseEgressPolicy([]byte(`{"rules":[{"all":{}}]}`))
+	p, err := ParseEgressPolicy([]byte(`{"rules":[{"https":{"hostnames":["*"],"ports":{"all":{}}}}]}`))
 	if err != nil {
 		t.Fatalf("ParseEgressPolicy: %v", err)
 	}
-	if p.GetRules()[0].GetAll() == nil {
-		t.Errorf("rule = %v, want the match-everything rule", p.GetRules()[0])
+	if p.GetRules()[0].GetHttps().GetPorts().GetAll() == nil {
+		t.Errorf("rule = %v, want the every-port HTTPS rule", p.GetRules()[0])
 	}
 }
 
@@ -91,8 +92,8 @@ metadata:
   atespace: team
   name: default
 rules:
-  - hostnames:
-      patterns: ["a.example.com"]
+  - http:
+      hostnames: ["a.example.com"]
 `))
 	if err != nil {
 		t.Fatalf("ParseEgressPolicy: %v", err)
@@ -113,15 +114,15 @@ func newClient(t *testing.T, ctrl *harnesstest.MockControlServer) *Client {
 }
 
 func policyWithMetadata(atespace, name string) *ateapipb.EgressPolicy {
-	p := &ateapipb.EgressPolicy{Rules: []*ateapipb.EgressRule{{Hostnames: &ateapipb.HostnameRule{Patterns: []string{"a.example.com"}}}}}
+	p := &ateapipb.EgressPolicy{Rules: []*ateapipb.EgressRule{{Http: &ateapipb.HttpRule{Hostnames: []string{"a.example.com"}}}}}
 	if atespace != "" || name != "" {
 		p.Metadata = &ateapipb.ResourceMetadata{Atespace: atespace, Name: name, Uid: "stale-uid", Version: 7}
 	}
 	return p
 }
 
-// TestCreateActorEgressPolicy_Metadata confirms metadata may be omitted or match the actor, is replaced by the actor's own, and is rejected when it names another atespace or policy.
-func TestCreateActorEgressPolicy_Metadata(t *testing.T) {
+// TestEnsureActorEgressPolicy_Metadata confirms metadata may be omitted or match the actor, is replaced by the actor's own, and is rejected when it names another atespace or policy.
+func TestEnsureActorEgressPolicy_Metadata(t *testing.T) {
 	for name, tc := range map[string]struct {
 		policy  *ateapipb.EgressPolicy
 		wantErr string
@@ -134,7 +135,7 @@ func TestCreateActorEgressPolicy_Metadata(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctrl := &harnesstest.MockControlServer{}
-			err := newClient(t, ctrl).CreateActorEgressPolicy(context.Background(), "conv-1", tc.policy)
+			err := newClient(t, ctrl).EnsureActorEgressPolicy(context.Background(), "conv-1", tc.policy)
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("error = %v, want one mentioning %q", err, tc.wantErr)
@@ -145,12 +146,43 @@ func TestCreateActorEgressPolicy_Metadata(t *testing.T) {
 				return
 			}
 			if err != nil {
-				t.Fatalf("CreateActorEgressPolicy: %v", err)
+				t.Fatalf("EnsureActorEgressPolicy: %v", err)
 			}
 			md := ctrl.EgressPolicyOf("conv-1").GetMetadata()
 			if md.GetAtespace() != "team" || md.GetName() != "default" || md.GetUid() != "" || md.GetVersion() != 0 {
 				t.Errorf("stored metadata = %v, want only the actor's atespace and the name default", md)
 			}
 		})
+	}
+}
+
+// TestEnsureActorEgressPolicy_Updates confirms an actor's policy is rewritten only when its rules change, under the version it was read at, and read again after a conflict.
+func TestEnsureActorEgressPolicy_Updates(t *testing.T) {
+	ctrl := &harnesstest.MockControlServer{}
+	c := newClient(t, ctrl)
+	ctx := context.Background()
+	first := &ateapipb.EgressPolicy{Rules: []*ateapipb.EgressRule{{Http: &ateapipb.HttpRule{Hostnames: []string{"a.example.com"}}}}}
+	second := &ateapipb.EgressPolicy{Rules: []*ateapipb.EgressRule{{Http: &ateapipb.HttpRule{Hostnames: []string{"b.example.com"}}}}}
+	if err := c.EnsureActorEgressPolicy(ctx, "conv-1", first); err != nil {
+		t.Fatal(err)
+	}
+	ctrl.EgressUpdateConflicts = 2
+	if err := c.EnsureActorEgressPolicy(ctx, "conv-1", second); err != nil {
+		t.Fatalf("ensuring new rules after conflicts: %v", err)
+	}
+	if got := ctrl.EgressPolicyOf("conv-1"); !proto.Equal(&ateapipb.EgressPolicy{Rules: got.GetRules()}, second) || ctrl.EgressPolicyUpdates() != 1 {
+		t.Errorf("stored rules = %v after %d updates, want the new rules written once", got.GetRules(), ctrl.EgressPolicyUpdates())
+	}
+	// A stale read shows the earlier rules, which equal the ones wanted now, so only Substrate's version check catches it.
+	ctrl.StaleEgressReads = 1
+	if err := c.EnsureActorEgressPolicy(ctx, "conv-1", first); err != nil {
+		t.Fatalf("ensuring rules a stale read shows as current: %v", err)
+	}
+	if got := ctrl.EgressPolicyOf("conv-1"); !proto.Equal(&ateapipb.EgressPolicy{Rules: got.GetRules()}, first) {
+		t.Errorf("stored rules = %v, want the wanted rules written despite the stale read", got.GetRules())
+	}
+	ctrl.EgressUpdateConflicts = 5
+	if err := c.EnsureActorEgressPolicy(ctx, "conv-1", first); err == nil {
+		t.Error("ensuring against a policy that keeps changing = nil, want an error to retry")
 	}
 }

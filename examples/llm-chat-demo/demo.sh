@@ -121,7 +121,7 @@ start_port_forward() {
 
 AGENT_URL=""
 TASK_ID=""
-TENANT=""
+CONTEXT_ID=""
 
 # waitForAgentReady polls chat-agent's AgentCard endpoint until it responds, or fails after 3 minutes.
 waitForAgentReady() {
@@ -136,17 +136,17 @@ waitForAgentReady() {
 # currentReply prints this task's current reply text, or empty if there is no task yet.
 currentReply() {
   [[ -n "$TASK_ID" ]] || return 0
-  "$A2A_CLI" --transport jsonrpc --timeout 30s get task "$AGENT_URL" "$TASK_ID" --tenant "$TENANT" -o json 2>/dev/null \
+  "$A2A_CLI" --transport jsonrpc --timeout 30s get task "$AGENT_URL" "$TASK_ID" -o json 2>/dev/null \
     | jq -r '.status.message.parts[0].text // empty' 2>/dev/null || true
 }
 
-# send sets REPLY to chat-agent's reply text and updates TASK_ID/TENANT, and must be called as a plain statement, never in a subshell.
+# send sets REPLY to chat-agent's reply text and updates TASK_ID/CONTEXT_ID, and must be called as a plain statement, never in a subshell.
 REPLY=""
 send() {
   local text=$1 out attempt before ok=0
   before="$(currentReply)"
   local -a cmd=("$A2A_CLI" --transport jsonrpc --timeout 120s send "$AGENT_URL" -o json)
-  [[ -n "$TASK_ID" ]] && cmd+=(--task "$TASK_ID" --tenant "$TENANT")
+  [[ -n "$TASK_ID" ]] && cmd+=(--task "$TASK_ID")
   cmd+=("$text")
   log "  running: ${cmd[*]}"
   for attempt in $(seq 1 6); do
@@ -167,7 +167,7 @@ send() {
   # Must fail here, before parsing $out, or a non-JSON error string silently produces an empty TASK_ID.
   [[ "$ok" == "1" ]] || fail "send(\"$text\") never succeeded after 6 attempts: $(tr '\n' ' ' <<<"$out")"
   TASK_ID="$(echo "$out" | jq -r '.id')"
-  TENANT="$(echo "$out" | jq -r '.metadata["checkpointd-tenant"]')"
+  CONTEXT_ID="$(echo "$out" | jq -r '.contextId')"
   REPLY="$(echo "$out" | jq -r '.status.message.parts[0].text')"
 }
 
@@ -176,7 +176,7 @@ pollForReplyChange() {
   local before=$1 i cur cur_reply prev_seen=""
   for i in $(seq 1 60); do
     sleep 5
-    cur="$("$A2A_CLI" --transport jsonrpc --timeout 30s get task "$AGENT_URL" "$TASK_ID" --tenant "$TENANT" -o json 2>/dev/null)" \
+    cur="$("$A2A_CLI" --transport jsonrpc --timeout 30s get task "$AGENT_URL" "$TASK_ID" -o json 2>/dev/null)" \
       || { start_port_forward; continue; }
     cur_reply="$(echo "$cur" | jq -r '.status.message.parts[0].text // empty' 2>/dev/null)"
     if [[ -n "$cur_reply" && "$cur_reply" != "$before" ]]; then

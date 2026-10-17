@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-apiVersion: ate.dev/v1alpha1
+apiVersion: ate.dev/v1
 kind: WorkerPool
 metadata:
   name: checkpointd-agent-crash-demo-harness
@@ -22,11 +22,14 @@ metadata:
 spec:
   replicas: 24
   workerImage: "${ATEOM_IMAGE}"
+  sandboxClasses:
+    - name: gvisor
   template:
     resources:
+      # Each worker's limits are the capacity its actors share, which fits one actor of 1 CPU and 512Mi.
       limits:
-        cpu: "1"
-        memory: 512Mi
+        cpu: "2"
+        memory: 1Gi
       requests:
         cpu: 100m
         memory: 256Mi

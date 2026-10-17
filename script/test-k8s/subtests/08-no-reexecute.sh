@@ -14,14 +14,14 @@
 
 # subtest_no_reexecute confirms a completed task is not re-driven by a later checkpointd-server restart.
 subtest_no_reexecute() {
-  local send_resp task_id tenant
+  local send_resp task_id context_id
   send_resp="$(a2a_cli send "$ECHO_URL" -o json "hello-no-reexecute")" || fail "a2a send failed"
   task_id="$(echo "$send_resp" | jq -r '.id')"
   [[ -n "$task_id" && "$task_id" != "null" ]] || fail "SendMessage did not return a task id (full response: $send_resp)"
-  tenant="$(taskTenant "$send_resp")"
+  context_id="$(taskContext "$send_resp")"
   log "  task $task_id submitted"
 
-  pollTaskState "$ECHO_URL" "$task_id" "$tenant" TASK_STATE_COMPLETED \
+  pollTaskState "$ECHO_URL" "$task_id" "$context_id" TASK_STATE_COMPLETED \
     || { dump_checkpointd_server_logs; fail "task $task_id never reached TASK_STATE_COMPLETED before the restart (last response: $LAST_GET_OUT)"; }
   local reply_text
   reply_text="$(echo "$LAST_GET_OUT" | jq -r '.status.message.parts[0].text')"
@@ -33,10 +33,10 @@ subtest_no_reexecute() {
   restart_checkpointd_server_pod
 
   # Resuming an already-completed session is a safe no-op, so the real check is that echo-agent's own actor wasn't invoked again.
-  checkCallNotRepeated "$tenant" "echo-agent" 0 "no-reexecute" "$restarted_at"
+  checkCallNotRepeated "$context_id" "echo-agent" 0 "no-reexecute" "$restarted_at"
 
   local rerun_resp rerun_state rerun_text
-  rerun_resp="$(a2a_cli get task "$ECHO_URL" "$task_id" --tenant "$tenant" -o json)" || fail "a2a get task failed after restart"
+  rerun_resp="$(a2a_cli get task "$ECHO_URL" "$task_id" -o json)" || fail "a2a get task failed after restart"
   rerun_state="$(echo "$rerun_resp" | jq -r '.status.state // empty')"
   [[ "$rerun_state" == "TASK_STATE_COMPLETED" ]] || fail "GetTask after restart: status.state = '$rerun_state', want TASK_STATE_COMPLETED (full response: $rerun_resp)"
   rerun_text="$(echo "$rerun_resp" | jq -r '.status.message.parts[0].text')"

@@ -30,7 +30,7 @@ containers:
       - --harness-addr
       - 0.0.0.0:80
       - --llama-addr # same in-cluster llama-completion Service chat-agent calls
-      - llama-completion.checkpointd-agent-crash-demo.svc:8080
+      - llama-completion.checkpointd-agent-crash-demo.svc.cluster.local:8080
     env:
       - name: CHECKPOINTD_AGENT
         value: "true"
@@ -50,8 +50,9 @@ containers:
       - name: CHECKPOINTD_EGRESS_POLICY
         value: |
           rules:
-            - hostnames:
-                patterns: ["llama-completion.checkpointd-agent-crash-demo.svc"]
+            - http:
+                hostnames: ["llama-completion.checkpointd-agent-crash-demo.svc.cluster.local"]
+                ports: {numbers: [8080]}
 # Makes the agent resilient against occasional routing failures or bugs by letting its harness reject a turn addressed to a different actor.
 volumes:
   - name: system-info
@@ -61,10 +62,10 @@ volumes:
             items:
               - field: ACTOR_METADATA_FIELD_NAME
                 path: actor-name
+# Substrate sizes each actor's sandbox by these limits, which every ActorTemplate must set.
+resources:
+  limits:
+    cpuMillicores: 1000
+    memoryBytes: 536870912
 snapshotConfig:
-  onPause: SNAPSHOT_CONTENT_SCOPE_FULL
-  onCommit: SNAPSHOT_CONTENT_SCOPE_FULL
-  storageLocation: "gs://ate-snapshots/checkpointd-agent-crash-demo/reviewer-agent/"
-sandboxConfig:
-  sandboxClass: SANDBOX_CLASS_GVISOR
-  configName: gvisor-default
+  preferredFidelity: SNAPSHOT_FIDELITY_MEMORY

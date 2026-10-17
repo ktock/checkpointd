@@ -198,9 +198,9 @@ a2a_cli() {
 # pollTaskState polls GetTask until it reaches want, storing the last response in LAST_GET_OUT.
 LAST_GET_OUT=""
 pollTaskState() {
-  local url=$1 id=$2 tenant=$3 want=$4 i state
+  local url=$1 id=$2 context_id=$3 want=$4 i state
   for i in $(seq 1 120); do
-    LAST_GET_OUT="$(a2a_cli get task "$url" "$id" --tenant "$tenant" -o json 2>/dev/null)" || true
+    LAST_GET_OUT="$(a2a_cli get task "$url" "$id" -o json 2>/dev/null)" || true
     state="$(echo "$LAST_GET_OUT" | jq -r '.status.state // empty')"
     [[ "$state" == "$want" ]] && return 0
     sleep 3
@@ -210,25 +210,25 @@ pollTaskState() {
 
 # taskWithArtifacts fetches id's Task including Artifacts via `a2a list tasks --with-artifacts`.
 taskWithArtifacts() {
-  local url=$1 id=$2 tenant=$3 i out
+  local url=$1 id=$2 context_id=$3 i out
   for i in $(seq 1 5); do
-    out="$(a2a_cli list tasks "$url" --with-artifacts --tenant "$tenant" -o json 2>/dev/null | jq -c --arg id "$id" '.tasks[] | select(.id == $id)')" || true
+    out="$(a2a_cli list tasks "$url" --with-artifacts -o json 2>/dev/null | jq -c --arg id "$id" '.tasks[] | select(.id == $id)')" || true
     [[ -n "$out" ]] && { echo "$out"; return 0; }
     sleep 1
   done
   return 1
 }
 
-# taskTenant extracts the tenant checkpointd stamps into a Task's own Metadata.
-taskTenant() {
-  echo "$1" | jq -r '.metadata["checkpointd-tenant"] // empty'
+# taskContext extracts the context of a Task, which is its checkpointd session.
+taskContext() {
+  echo "$1" | jq -r '.contextId // empty'
 }
 
 # pollTaskNotTerminal polls GetTask until it observes any non-terminal state.
 pollTaskNotTerminal() {
-  local url=$1 id=$2 tenant=$3 i state
+  local url=$1 id=$2 context_id=$3 i state
   for i in $(seq 1 60); do
-    LAST_GET_OUT="$(a2a_cli get task "$url" "$id" --tenant "$tenant" -o json 2>/dev/null)" || true
+    LAST_GET_OUT="$(a2a_cli get task "$url" "$id" -o json 2>/dev/null)" || true
     state="$(echo "$LAST_GET_OUT" | jq -r '.status.state // empty')"
     case "$state" in
       TASK_STATE_COMPLETED | TASK_STATE_FAILED | TASK_STATE_CANCELED | TASK_STATE_REJECTED | "") ;;
@@ -241,14 +241,14 @@ pollTaskNotTerminal() {
 
 # resolveWorkerPod prints the Kubernetes worker pod currently backing agent's actor.
 resolveWorkerPod() {
-  local url=$1 id=$2 tenant=$3 agent=$4
+  local url=$1 id=$2 context_id=$3 agent=$4
   local task_out session_id actor_name a worker_ns worker_pod
   for i in $(seq 1 300); do
-    task_out="$(a2a_cli get task "$url" "$id" --tenant "$tenant" -o json 2>/dev/null)" || true
-    session_id="$(echo "$task_out" | jq -r '.metadata["checkpointd-tenant"] // empty' 2>/dev/null)"
+    task_out="$(a2a_cli get task "$url" "$id" -o json 2>/dev/null)" || true
+    session_id="$(echo "$task_out" | jq -r '.contextId // empty' 2>/dev/null)"
     if [[ -n "$session_id" ]]; then
       actor_name="$(actorName "$session_id" "$agent")"
-      a="$(run_kubectl_ate get actors -a "$ATESPACE" -o json 2>/dev/null | jq -c --arg name "$actor_name" '[.actors[] | select(.metadata.name == $name)] | .[0] // empty' 2>/dev/null)"
+      a="$(run_kubectl_ate get actors -a "$ATESPACE" -o json 2>/dev/null | jq -c --arg name "$actor_name" '[(.actors // [])[] | select(.metadata.name == $name)] | .[0] // empty' 2>/dev/null)"
       if [[ -n "$a" && "$a" != "empty" && "$a" != "null" ]]; then
         worker_ns="$(echo "$a" | jq -r '.status.workerAssignment.workerNamespace // empty')"
         worker_pod="$(echo "$a" | jq -r '.status.workerAssignment.workerPod // empty')"
@@ -305,9 +305,9 @@ countRelaysTo() {
 
 # checkCallNotRepeated asserts checkpointd dispatched exactly want turns to one private actor, counting only those after the optional Unix time with fractional seconds.
 checkCallNotRepeated() {
-  local tenant=$1 target=$2 want=$3 label=$4 since=${5:-0}
+  local context_id=$1 target=$2 want=$3 label=$4 since=${5:-0}
   local targetActorID
-  targetActorID="$(actorName "$tenant" "$target")"
+  targetActorID="$(actorName "$context_id" "$target")"
   local count
   count="$(countRelaysTo "$targetActorID" "$since")"
   [[ "$count" == "$want" ]] \

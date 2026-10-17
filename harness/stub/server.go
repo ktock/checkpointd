@@ -31,10 +31,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/agent-substrate/substrate/pkg/proto/ateapipb"
 	"github.com/google/uuid"
 	"github.com/ktock/checkpointd/harness"
 	"github.com/ktock/checkpointd/proto"
+	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -139,9 +139,9 @@ func selfSignedCert() (tls.Certificate, error) {
 type controlServer struct {
 	ateapipb.UnimplementedControlServer
 	workerHost string
-	mu        sync.Mutex
-	snapshots map[string]string
-	actors    map[string]*ateapipb.ActorStatus
+	mu         sync.Mutex
+	snapshots  map[string]*ateapipb.Snapshot
+	actors     map[string]*ateapipb.ActorStatus
 }
 
 func (c *controlServer) CreateAtespace(_ context.Context, req *ateapipb.CreateAtespaceRequest) (*ateapipb.Atespace, error) {
@@ -176,15 +176,12 @@ func (c *controlServer) GetActor(_ context.Context, req *ateapipb.GetActorReques
 func (c *controlServer) ResumeActor(_ context.Context, req *ateapipb.ResumeActorRequest) (*ateapipb.ResumeActorResponse, error) {
 	name := req.GetActor().GetName()
 	c.mu.Lock()
-	latest := c.snapshots[name]
-	var externalSnapshot *ateapipb.ExternalSnapshot
-	if latest != "" {
-		externalSnapshot = &ateapipb.ExternalSnapshot{SnapshotUri: latest}
-	}
 	st := &ateapipb.ActorStatus{
 		State:            ateapipb.ActorState_ACTOR_STATE_RUNNING,
-		WorkerAssignment: &ateapipb.WorkerAssignment{WorkerPodIp: c.workerHost},
-		ExternalSnapshot: externalSnapshot,
+		WorkerAssignment: &ateapipb.WorkerAssignment{WorkerPodIps: []string{c.workerHost}},
+	}
+	if latest := c.snapshots[name]; latest != nil {
+		st.Snapshots, st.LastAssignedGeneration = []*ateapipb.Snapshot{latest}, latest.GetGeneration()
 	}
 	if c.actors == nil {
 		c.actors = make(map[string]*ateapipb.ActorStatus)
@@ -199,16 +196,20 @@ func (c *controlServer) ResumeActor(_ context.Context, req *ateapipb.ResumeActor
 
 func (c *controlServer) SuspendActor(_ context.Context, req *ateapipb.SuspendActorRequest) (*ateapipb.SuspendActorResponse, error) {
 	name := req.GetActor().GetName()
-	// A genuinely successful checkpoint always advances its external snapshot to a
+	// A genuinely successful checkpoint always advances its snapshot to a
 	// fresh name (see this struct's own snapshots field doc comment) -- mint
 	// one here too.
-	snapshot := uuid.NewString()
 	c.mu.Lock()
 	if c.snapshots == nil {
-		c.snapshots = make(map[string]string)
+		c.snapshots = make(map[string]*ateapipb.Snapshot)
+	}
+	snapshot := &ateapipb.Snapshot{
+		Uuid: uuid.NewString(), Generation: c.snapshots[name].GetGeneration() + 1,
+		Owner: ateapipb.SnapshotOwner_SNAPSHOT_OWNER_ACTOR, Fidelity: ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
+		DurableSnapshot: &ateapipb.SnapshotStorage{State: ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED},
 	}
 	c.snapshots[name] = snapshot
-	st := &ateapipb.ActorStatus{State: ateapipb.ActorState_ACTOR_STATE_SUSPENDED, ExternalSnapshot: &ateapipb.ExternalSnapshot{SnapshotUri: snapshot}}
+	st := &ateapipb.ActorStatus{State: ateapipb.ActorState_ACTOR_STATE_SUSPENDED, Snapshots: []*ateapipb.Snapshot{snapshot}, LastAssignedGeneration: snapshot.GetGeneration()}
 	if c.actors == nil {
 		c.actors = make(map[string]*ateapipb.ActorStatus)
 	}

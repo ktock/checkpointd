@@ -22,22 +22,20 @@ import (
 	"os"
 	"strings"
 
+	"github.com/ktock/checkpointd/cmd/checkpointd/utils"
 	config "github.com/ktock/checkpointd/internal/config/checkpointd"
 	"github.com/ktock/checkpointd/internal/controller"
 	"github.com/ktock/checkpointd/internal/controller/eventlog"
 	"github.com/ktock/checkpointd/internal/harness/substrate"
-	"github.com/ktock/checkpointd/proto"
 	"github.com/sirupsen/logrus"
 )
-
-var log = logrus.New()
 
 // slogLevel backs the slog handler below and is updated by --log-level once
 // flags are parsed, after this file's own init() has already run.
 var slogLevel = new(slog.LevelVar)
 
 func init() {
-	log.SetFormatter(&logrus.JSONFormatter{})
+	utils.SetFormatter(&logrus.JSONFormatter{})
 	// Some internal packages log via slog instead of this file's own logrus logger, so slog's default handler needs to be JSON too.
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{
 		Level: slogLevel,
@@ -53,7 +51,7 @@ func init() {
 // setLogLevel applies level to both this process's loggers: this file's own
 // logrus logger, and the slog default used by internal packages.
 func setLogLevel(level logrus.Level) {
-	log.SetLevel(level)
+	utils.SetLevel(level)
 	switch {
 	case level >= logrus.DebugLevel:
 		slogLevel.Set(slog.LevelDebug)
@@ -66,16 +64,28 @@ func setLogLevel(level logrus.Level) {
 	}
 }
 
-func newController(ctx context.Context, cfg *config.Config, ctrlOpts substrate.ControlAPIOptions) (*controller.Controller, eventlog.EventLog, error) {
+// newController builds the controller of cfg's harnesses, and returns it with its event log and ctrlOpts, which then carry the incarnation registry every substrate harness checks its actors' processes with.
+func newController(ctx context.Context, cfg *config.Config, ctrlOpts substrate.ControlAPIOptions) (*controller.Controller, eventlog.EventLog, substrate.ControlAPIOptions, error) {
+	el, err := buildEventLog(cfg)
+	if err != nil {
+		return nil, nil, ctrlOpts, fmt.Errorf("building event log: %w", err)
+	}
+	db, _, ok := eventlog.SQLDB(el)
+	if !ok {
+		return nil, nil, ctrlOpts, fmt.Errorf("checkpointd requires a SQL-backed event log (sqlite or postgres), not %T", el)
+	}
+	if ctrlOpts.Incarnations, err = substrate.NewSQLIncarnations(ctx, db); err != nil {
+		return nil, nil, ctrlOpts, err
+	}
 	reg := controller.NewRegistry()
 	var defaultHarnessID string
 	for _, sc := range cfg.Registry.Substrate {
 		h, err := sc.NewHarness(sc.Endpoint, ctrlOpts)
 		if err != nil {
-			return nil, nil, fmt.Errorf("substrate harness %q: %w", sc.ID, err)
+			return nil, nil, ctrlOpts, fmt.Errorf("substrate harness %q: %w", sc.ID, err)
 		}
 		if err := reg.RegisterHarness(sc.ID, h); err != nil {
-			return nil, nil, fmt.Errorf("register substrate harness %q: %w", sc.ID, err)
+			return nil, nil, ctrlOpts, fmt.Errorf("register substrate harness %q: %w", sc.ID, err)
 		}
 		if sc.Default {
 			defaultHarnessID = sc.ID
@@ -83,13 +93,8 @@ func newController(ctx context.Context, cfg *config.Config, ctrlOpts substrate.C
 	}
 	if defaultHarnessID != "" {
 		if err := reg.SetDefaultHarness(defaultHarnessID); err != nil {
-			return nil, nil, fmt.Errorf("set default harness %q: %w", defaultHarnessID, err)
+			return nil, nil, ctrlOpts, fmt.Errorf("set default harness %q: %w", defaultHarnessID, err)
 		}
-	}
-
-	el, err := buildEventLog(cfg)
-	if err != nil {
-		return nil, nil, fmt.Errorf("building event log: %w", err)
 	}
 
 	c, err := controller.New(ctx, controller.Config{
@@ -97,9 +102,9 @@ func newController(ctx context.Context, cfg *config.Config, ctrlOpts substrate.C
 		EventLogBuilder: func() (eventlog.EventLog, error) { return el, nil },
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, ctrlOpts, err
 	}
-	return c, el, nil
+	return c, el, ctrlOpts, nil
 }
 
 // buildEventLog constructs cfg.EventLog's configured backend.
@@ -112,51 +117,4 @@ func buildEventLog(cfg *config.Config) (eventlog.EventLog, error) {
 		return eventlog.OpenPostgresEventLog(dsn)
 	}
 	return eventlog.OpenSQLiteEventLog(cfg.EventLog.SQLiteConfig.Filename)
-}
-
-// rawExec runs req against c and returns the concatenated text of the response.
-func rawExec(ctx context.Context, c *controller.Controller, req *proto.CreateInteractionEvent) (string, error) {
-	var out strings.Builder
-	var confirmation *proto.ConfirmationContent
-	handler := controller.ExecHandler(func(resp *proto.CreateInteractionResponse) error {
-		for _, step := range resp.GetOutputs() {
-			contentStep := step.GetContent()
-			if contentStep == nil {
-				continue
-			}
-			for _, ct := range contentStep.Content {
-				if conf := ct.GetConfirmation(); conf != nil {
-					confirmation = conf
-				}
-				if t := ct.GetText(); t != nil {
-					out.WriteString(t.Text)
-				}
-			}
-		}
-		return nil
-	})
-	if err := c.Exec(ctx, req, handler); err != nil {
-		return "", err
-	}
-	if confirmation != nil {
-		return "", fmt.Errorf("agent requested approval (%q); checkpointd does not support interactive confirmation", confirmation.GetQuestion())
-	}
-	if out.Len() == 0 {
-		return "", fmt.Errorf("agent %s produced no output for this turn", req.AgentId)
-	}
-	return out.String(), nil
-}
-
-// userStep wraps text as a single user content step.
-func userStep(text string) *proto.Step {
-	return &proto.Step{
-		Type: &proto.Step_Content{
-			Content: &proto.ContentStep{
-				Role: "user",
-				Content: []*proto.Content{{
-					Type: &proto.Content_Text{Text: &proto.TextContent{Text: text}},
-				}},
-			},
-		},
-	}
 }

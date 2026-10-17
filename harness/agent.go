@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"strings"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -29,7 +30,7 @@ import (
 	"github.com/ktock/checkpointd/proto"
 )
 
-// NewAgentHarness drives every invocation as one call to executor.Execute.
+// NewAgentHarness drives every invocation as one call to executor.Execute, or to executor.Cancel for a hop that cancels the agent's task.
 func NewAgentHarness(executor a2asrv.AgentExecutor) proto.HarnessServiceServer {
 	return newActorRuntime(func(cc *callContext, current *a2a.Message, history storedHistory) (*hop.Data, error) {
 		// current is nil when the triggering hop yielded nothing at all.
@@ -38,6 +39,11 @@ func NewAgentHarness(executor a2asrv.AgentExecutor) proto.HarnessServiceServer {
 		if current != nil {
 			taskID = current.TaskID
 			contextID = current.ContextID
+		}
+		// A task ID checkpointd assigned takes the place of the one the SDK would mint.
+		assigned := cc.current.TaskID
+		if assigned != "" {
+			taskID = assigned
 		}
 		execCtx := &a2asrv.ExecutorContext{
 			Message:   current,
@@ -56,10 +62,25 @@ func NewAgentHarness(executor a2asrv.AgentExecutor) proto.HarnessServiceServer {
 			execCtx.StoredTask = &t
 		}
 
+		events := executor.Execute
+		if cc.current.Cancel {
+			// The agent's task runs nothing by now, so its cancellation runs the agent's own cancellation logic on the stored task, as a2a-go's server does.
+			events = executor.Cancel
+			if execCtx.StoredTask != nil {
+				if execCtx.ContextID == "" {
+					execCtx.ContextID = execCtx.StoredTask.ContextID
+				}
+				// A task being canceled has not ended, whatever the agent's last answer reported, and a2a-go's server never cancels an ended task.
+				if execCtx.StoredTask.Status.State.Terminal() {
+					execCtx.StoredTask.Status.State = a2a.TaskStateWorking
+				}
+			}
+		}
+
 		var data hop.Data
 		established := execCtx.StoredTask != nil
 		var terminal bool
-		for event, err := range executor.Execute(context.Background(), execCtx) {
+		for event, err := range events(context.Background(), execCtx) {
 			if err != nil {
 				return nil, err
 			}
@@ -91,6 +112,9 @@ func NewAgentHarness(executor a2asrv.AgentExecutor) proto.HarnessServiceServer {
 				mergeMetadata(t, v.Metadata)
 				data.Type = hop.DataTypeTask
 				terminal = v.Status.State.Terminal()
+				if err := checkAssignedTaskID(assigned, t); err != nil {
+					return nil, err
+				}
 				if selfContinue(v.Status.State) {
 					cc.flushSelf(&data)
 				}
@@ -124,12 +148,23 @@ func NewAgentHarness(executor a2asrv.AgentExecutor) proto.HarnessServiceServer {
 				data.Message = nil
 				established = true
 				terminal = data.Task.Status.State.Terminal()
+				if err := checkAssignedTaskID(assigned, data.Task); err != nil {
+					return nil, err
+				}
 				if selfContinue(data.Task.Status.State) {
 					cc.flushSelf(&data)
 				}
 			default:
 				return nil, fmt.Errorf("agent yielded a %T event; checkpointd supports only a2a.Message, a2a.Task, a2a.TaskStatusUpdateEvent, and a2a.TaskArtifactUpdateEvent", event)
 			}
+			if err := checkAssignedTaskID(assigned, data.Task); err != nil {
+				return nil, err
+			}
+		}
+		// A handler with nothing to cancel yields nothing, and a reply without the task would break the actor's history.
+		if cc.current.Cancel && data.Type == hop.DataTypeUnspecified && execCtx.StoredTask != nil {
+			seedTask(execCtx, &data.Task).Status.State = a2a.TaskStateCanceled
+			data.Type = hop.DataTypeTask
 		}
 		// An Execute() call must not return while still reporting
 		// Working/Submitted.
@@ -143,6 +178,14 @@ func NewAgentHarness(executor a2asrv.AgentExecutor) proto.HarnessServiceServer {
 		}
 		return &data, nil
 	})
+}
+
+// checkAssignedTaskID rejects task when it claims an ID other than the one checkpointd assigned.
+func checkAssignedTaskID(assigned a2a.TaskID, task *a2a.Task) error {
+	if assigned == "" || task == nil || task.ID == "" || task.ID == assigned {
+		return nil
+	}
+	return fmt.Errorf("agent claimed task %s, but checkpointd assigned task %s: %w", task.ID, assigned, a2a.ErrInvalidAgentResponse)
 }
 
 // seedTask initializes *task from execCtx.StoredTask when resuming an
@@ -209,17 +252,44 @@ func callContextOf(execCtx *a2asrv.ExecutorContext) *callContext {
 // a2aclient.NewFromCard; pass it alongside a2aclient.WithDefaultsDisabled()
 // so a real card's own http(s) interface is never selected instead.
 func WithTransport(execCtx *a2asrv.ExecutorContext) a2aclient.FactoryOption {
+	return a2aclient.WithTransport(hop.CheckpointdTransportProtocol, pipeTransportFactory(execCtx, func(iface *a2a.AgentInterface) (string, error) {
+		return strings.TrimPrefix(iface.URL, hop.CheckpointdURLPrefix), nil
+	}))
+}
+
+// WithGatewayTransport is WithTransport for the cards kagent's A2A gateway serves, whose JSON-RPC URL ends in the target agent's ID.
+// Pass it alongside a2aclient.WithDefaultsDisabled() so the call is relayed by checkpointd instead of sent to the gateway.
+func WithGatewayTransport(execCtx *a2asrv.ExecutorContext) a2aclient.FactoryOption {
+	return a2aclient.WithTransport(a2a.TransportProtocolJSONRPC, pipeTransportFactory(execCtx, gatewayAgentID))
+}
+
+// pipeTransportFactory builds execCtx's durable transport to the agent target names for an interface.
+func pipeTransportFactory(execCtx *a2asrv.ExecutorContext, target func(*a2a.AgentInterface) (string, error)) a2aclient.TransportFactory {
 	cc := callContextOf(execCtx)
 	// SendMessage needs a fallback TaskID/ContextID for a
 	// nested call's own outbound request.
 	taskID, contextID := execCtx.TaskID, execCtx.ContextID
-	return a2aclient.WithTransport(hop.CheckpointdTransportProtocol, a2aclient.TransportFactoryFn(
-		func(ctx context.Context, card *a2a.AgentCard, iface *a2a.AgentInterface) (a2aclient.Transport, error) {
-			if cc == nil {
-				return nil, fmt.Errorf("harness: execCtx not built by NewAgentHarness's own adapter")
-			}
-			target := strings.TrimPrefix(iface.URL, hop.CheckpointdURLPrefix)
-			return &pipeTransport{rt: cc.rt, inv: cc.inv, agentID: cc.agentID, target: target, taskID: taskID, contextID: contextID}, nil
-		},
-	))
+	return a2aclient.TransportFactoryFn(func(ctx context.Context, card *a2a.AgentCard, iface *a2a.AgentInterface) (a2aclient.Transport, error) {
+		if cc == nil {
+			return nil, fmt.Errorf("harness: execCtx not built by NewAgentHarness's own adapter")
+		}
+		id, err := target(iface)
+		if err != nil {
+			return nil, err
+		}
+		return &pipeTransport{rt: cc.rt, inv: cc.inv, agentID: cc.agentID, target: id, taskID: taskID, contextID: contextID}, nil
+	})
+}
+
+// gatewayAgentID returns the agent ID at the end of a kagent gateway URL, which serves agent namespace/name at /agents/namespace/name.
+func gatewayAgentID(iface *a2a.AgentInterface) (string, error) {
+	u, err := url.Parse(iface.URL)
+	if err != nil {
+		return "", fmt.Errorf("harness: parsing agent URL %q: %w", iface.URL, err)
+	}
+	_, id, ok := strings.Cut(strings.Trim(u.Path, "/"), "agents/")
+	if !ok || id == "" {
+		return "", fmt.Errorf("harness: agent URL %q does not name an agent under /agents/", iface.URL)
+	}
+	return id, nil
 }

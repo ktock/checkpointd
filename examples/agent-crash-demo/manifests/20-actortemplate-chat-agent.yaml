@@ -30,11 +30,11 @@ containers:
       - --harness-addr
       - 0.0.0.0:80
       - --checkpointd-addr # resolves reviewer-agent's AgentCard
-      - checkpointd-server.checkpointd-agent-crash-demo.svc:80
+      - checkpointd-server.checkpointd-agent-crash-demo.svc.cluster.local:80
       - --llama-addr # in-cluster llama-completion Service
-      - llama-completion.checkpointd-agent-crash-demo.svc:8080
+      - llama-completion.checkpointd-agent-crash-demo.svc.cluster.local:8080
       - --ledger-addr # in-cluster crash-ledger Service
-      - crash-ledger.checkpointd-agent-crash-demo.svc:8080
+      - crash-ledger.checkpointd-agent-crash-demo.svc.cluster.local:8080
     env:
       - name: CHECKPOINTD_AGENT
         value: "true"
@@ -54,12 +54,15 @@ containers:
       - name: CHECKPOINTD_EGRESS_POLICY
         value: |
           rules:
-            - hostnames:
-                patterns: ["checkpointd-server.checkpointd-agent-crash-demo.svc"]
-            - hostnames:
-                patterns: ["llama-completion.checkpointd-agent-crash-demo.svc"]
-            - hostnames:
-                patterns: ["crash-ledger.checkpointd-agent-crash-demo.svc"]
+            - http:
+                hostnames: ["checkpointd-server.checkpointd-agent-crash-demo.svc.cluster.local"]
+                ports: {numbers: [80]}
+            - http:
+                hostnames: ["llama-completion.checkpointd-agent-crash-demo.svc.cluster.local"]
+                ports: {numbers: [8080]}
+            - http:
+                hostnames: ["crash-ledger.checkpointd-agent-crash-demo.svc.cluster.local"]
+                ports: {numbers: [8080]}
 # Makes the agent resilient against occasional routing failures or bugs by letting its harness reject a turn addressed to a different actor.
 volumes:
   - name: system-info
@@ -69,11 +72,11 @@ volumes:
             items:
               - field: ACTOR_METADATA_FIELD_NAME
                 path: actor-name
-# FULL snapshot scope captures process memory, letting chat-agent's conversation var survive a checkpoint/resume unaided.
+# MEMORY snapshot fidelity captures process memory, letting chat-agent's conversation var survive a checkpoint/resume unaided.
+# Substrate sizes each actor's sandbox by these limits, which every ActorTemplate must set.
+resources:
+  limits:
+    cpuMillicores: 1000
+    memoryBytes: 536870912
 snapshotConfig:
-  onPause: SNAPSHOT_CONTENT_SCOPE_FULL
-  onCommit: SNAPSHOT_CONTENT_SCOPE_FULL
-  storageLocation: "gs://ate-snapshots/checkpointd-agent-crash-demo/chat-agent/"
-sandboxConfig:
-  sandboxClass: SANDBOX_CLASS_GVISOR
-  configName: gvisor-default
+  preferredFidelity: SNAPSHOT_FIDELITY_MEMORY

@@ -18,7 +18,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/agent-substrate/substrate/pkg/proto/ateapipb"
+	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
@@ -49,7 +49,7 @@ func (l *TemplateLister) ListActorTemplates(ctx context.Context, atespace string
 	var templates []*ateapipb.ActorTemplate
 	pageToken := ""
 	for {
-		resp, err := client.ListActorTemplates(ctx, &ateapipb.ListActorTemplatesRequest{Atespace: atespace, PageToken: pageToken})
+		resp, err := client.ListActorTemplates(ctx, &ateapipb.ListActorTemplatesRequest{Atespace: atespace, Options: &ateapipb.ListOptions{PageToken: pageToken}})
 		if err != nil {
 			return nil, fmt.Errorf("error when calling Control.ListActorTemplates: %w", err)
 		}

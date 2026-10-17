@@ -24,10 +24,10 @@ import (
 	"os"
 	"time"
 
-	"github.com/agent-substrate/substrate/pkg/proto/ateapipb"
 	"github.com/ktock/checkpointd/internal/ate"
 	"github.com/ktock/checkpointd/internal/harness"
 	"github.com/ktock/checkpointd/internal/harness/substrate"
+	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"gopkg.in/yaml.v3"
 )
 

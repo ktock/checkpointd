@@ -33,7 +33,8 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	HarnessService_Connect_FullMethodName = "/ax.HarnessService/Connect"
+	HarnessService_Connect_FullMethodName          = "/ax.HarnessService/Connect"
+	HarnessService_ClaimIncarnation_FullMethodName = "/ax.HarnessService/ClaimIncarnation"
 )
 
 // HarnessServiceClient is the client API for HarnessService service.
@@ -45,6 +46,12 @@ type HarnessServiceClient interface {
 	// mid-stream), and the server streams zero or more HarnessResponse{outputs}
 	// frames terminated by exactly one HarnessResponse{end}.
 	Connect(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[HarnessRequest, HarnessResponse], error)
+	// ClaimIncarnation makes a process that holds no incarnation token adopt
+	// the given one, and returns the token the process holds either way.
+	// checkpointd issues every token, and a process keeps its token only in
+	// memory, so a resumed process holding the token of the last checkpoint
+	// proves that its memory came back with it.
+	ClaimIncarnation(ctx context.Context, in *ClaimIncarnationRequest, opts ...grpc.CallOption) (*ClaimIncarnationResponse, error)
 }
 
 type harnessServiceClient struct {
@@ -68,6 +75,16 @@ func (c *harnessServiceClient) Connect(ctx context.Context, opts ...grpc.CallOpt
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type HarnessService_ConnectClient = grpc.BidiStreamingClient[HarnessRequest, HarnessResponse]
 
+func (c *harnessServiceClient) ClaimIncarnation(ctx context.Context, in *ClaimIncarnationRequest, opts ...grpc.CallOption) (*ClaimIncarnationResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ClaimIncarnationResponse)
+	err := c.cc.Invoke(ctx, HarnessService_ClaimIncarnation_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // HarnessServiceServer is the server API for HarnessService service.
 // All implementations must embed UnimplementedHarnessServiceServer
 // for forward compatibility.
@@ -77,6 +94,12 @@ type HarnessServiceServer interface {
 	// mid-stream), and the server streams zero or more HarnessResponse{outputs}
 	// frames terminated by exactly one HarnessResponse{end}.
 	Connect(grpc.BidiStreamingServer[HarnessRequest, HarnessResponse]) error
+	// ClaimIncarnation makes a process that holds no incarnation token adopt
+	// the given one, and returns the token the process holds either way.
+	// checkpointd issues every token, and a process keeps its token only in
+	// memory, so a resumed process holding the token of the last checkpoint
+	// proves that its memory came back with it.
+	ClaimIncarnation(context.Context, *ClaimIncarnationRequest) (*ClaimIncarnationResponse, error)
 	mustEmbedUnimplementedHarnessServiceServer()
 }
 
@@ -89,6 +112,9 @@ type UnimplementedHarnessServiceServer struct{}
 
 func (UnimplementedHarnessServiceServer) Connect(grpc.BidiStreamingServer[HarnessRequest, HarnessResponse]) error {
 	return status.Error(codes.Unimplemented, "method Connect not implemented")
+}
+func (UnimplementedHarnessServiceServer) ClaimIncarnation(context.Context, *ClaimIncarnationRequest) (*ClaimIncarnationResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ClaimIncarnation not implemented")
 }
 func (UnimplementedHarnessServiceServer) mustEmbedUnimplementedHarnessServiceServer() {}
 func (UnimplementedHarnessServiceServer) testEmbeddedByValue()                        {}
@@ -118,13 +144,36 @@ func _HarnessService_Connect_Handler(srv interface{}, stream grpc.ServerStream) 
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type HarnessService_ConnectServer = grpc.BidiStreamingServer[HarnessRequest, HarnessResponse]
 
+func _HarnessService_ClaimIncarnation_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ClaimIncarnationRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(HarnessServiceServer).ClaimIncarnation(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: HarnessService_ClaimIncarnation_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(HarnessServiceServer).ClaimIncarnation(ctx, req.(*ClaimIncarnationRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // HarnessService_ServiceDesc is the grpc.ServiceDesc for HarnessService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
 var HarnessService_ServiceDesc = grpc.ServiceDesc{
 	ServiceName: "ax.HarnessService",
 	HandlerType: (*HarnessServiceServer)(nil),
-	Methods:     []grpc.MethodDesc{},
+	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "ClaimIncarnation",
+			Handler:    _HarnessService_ClaimIncarnation_Handler,
+		},
+	},
 	Streams: []grpc.StreamDesc{
 		{
 			StreamName:    "Connect",

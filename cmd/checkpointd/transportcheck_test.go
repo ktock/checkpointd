@@ -42,7 +42,7 @@ func TestServer_RealClientOverJSONRPC(t *testing.T) {
 		reply := taskReply(in, "a", "", a2a.TaskStateCompleted, "done:"+textOf(inMessage(in)))
 		return reply, nil
 	}}
-	c, el, store := newTestServerController(t, map[string]harness.Harness{"a": a})
+	ss, recorder, _ := newTestSessions(t, map[string]harness.Harness{"a": a})
 
 	cards := newAgentCardStore(map[string]*config.AgentCardConfig{
 		"a": {Name: "Agent A", Description: "test agent"},
@@ -52,7 +52,7 @@ func TestServer_RealClientOverJSONRPC(t *testing.T) {
 	// with the correct base URL for each agent's AgentCard from the start.
 	ts := httptest.NewUnstartedServer(nil)
 	baseURL := "http://" + ts.Listener.Addr().String()
-	ts.Config = &http.Server{Handler: buildServerMux(cards, baseURL, c, el, store, newTestRegistry(t), "pod-1", "uid-1", nil)}
+	ts.Config = &http.Server{Handler: buildServerMux(cards, baseURL, ss, recorder)}
 	ts.Start()
 	defer ts.Close()
 
@@ -98,10 +98,8 @@ func TestServer_RealClientOverJSONRPC(t *testing.T) {
 		t.Errorf("final reply text = %q, want %q", got, want)
 	}
 
-	// GetTask afterward must agree; Tenant echoes back the sessionID
-	// SendMessage stamped into Metadata.
-	sessionID, _ := task.Metadata[checkpointdTaskMetaTenant].(string)
-	final, err := client.GetTask(ctx, &a2a.GetTaskRequest{ID: task.ID, Tenant: sessionID})
+	// GetTask afterward must agree.
+	final, err := client.GetTask(ctx, &a2a.GetTaskRequest{ID: task.ID})
 	if err != nil {
 		t.Fatalf("client.GetTask: %v", err)
 	}
@@ -124,10 +122,10 @@ func TestServer_RealClientOverJSONRPC(t *testing.T) {
 // that a sync which finds zero agents still counts as ready (checkpointd
 // can be deployed before its agents exist).
 func TestServer_ReadyEndpoint(t *testing.T) {
-	c, el, store := newTestServerController(t, nil)
+	ss, recorder, _ := newTestSessions(t, nil)
 
 	cards := newAgentCardStore(nil)
-	ts := httptest.NewServer(buildServerMux(cards, "http://ignored", c, el, store, newTestRegistry(t), "pod-1", "uid-1", nil))
+	ts := httptest.NewServer(buildServerMux(cards, "http://ignored", ss, recorder))
 	defer ts.Close()
 
 	get := func() int {
@@ -160,10 +158,10 @@ func TestServer_ReadyEndpoint(t *testing.T) {
 // the DB is up, 503 once it's closed out from under the store, simulating
 // the wedged-connection case a livenessProbe is meant to catch.
 func TestServer_HealthzEndpoint(t *testing.T) {
-	c, el, store := newTestServerController(t, nil)
+	ss, recorder, el := newTestSessions(t, nil)
 
 	cards := newAgentCardStore(nil)
-	ts := httptest.NewServer(buildServerMux(cards, "http://ignored", c, el, store, newTestRegistry(t), "pod-1", "uid-1", nil))
+	ts := httptest.NewServer(buildServerMux(cards, "http://ignored", ss, recorder))
 	defer ts.Close()
 
 	get := func() int {
@@ -201,14 +199,14 @@ func TestServer_GetTask_AcceptsSnakeCaseHistoryLength(t *testing.T) {
 		reply := taskReply(in, "a", "", a2a.TaskStateCompleted, "done:"+textOf(inMessage(in)))
 		return reply, nil
 	}}
-	c, el, store := newTestServerController(t, map[string]harness.Harness{"a": a})
+	ss, recorder, _ := newTestSessions(t, map[string]harness.Harness{"a": a})
 
 	cards := newAgentCardStore(map[string]*config.AgentCardConfig{
 		"a": {Name: "Agent A", Description: "test agent"},
 	})
 	ts := httptest.NewUnstartedServer(nil)
 	baseURL := "http://" + ts.Listener.Addr().String()
-	ts.Config = &http.Server{Handler: checkTransportPreconditions(buildServerMux(cards, baseURL, c, el, store, newTestRegistry(t), "pod-1", "uid-1", nil))}
+	ts.Config = &http.Server{Handler: checkTransportPreconditions(buildServerMux(cards, baseURL, ss, recorder))}
 	ts.Start()
 	defer ts.Close()
 
@@ -238,8 +236,7 @@ func TestServer_GetTask_AcceptsSnakeCaseHistoryLength(t *testing.T) {
 
 	// Raw POST bypassing a2aclient (which always sends the spec-correct
 	// historyLength), matching what the TCK's own client sends on the wire.
-	sessionID, _ := task.Metadata[checkpointdTaskMetaTenant].(string)
-	body := `{"jsonrpc":"2.0","id":1,"method":"GetTask","params":{"id":"` + string(task.ID) + `","tenant":"` + sessionID + `","history_length":1}}`
+	body := `{"jsonrpc":"2.0","id":1,"method":"GetTask","params":{"id":"` + string(task.ID) + `","history_length":1}}`
 	req, _ := http.NewRequest(http.MethodPost, baseURL+"/agents/a/", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := http.DefaultClient.Do(req)
@@ -274,10 +271,10 @@ func TestCheckTransportPreconditions_Version(t *testing.T) {
 	cards := newAgentCardStore(map[string]*config.AgentCardConfig{
 		"a": {Name: "Agent A"},
 	})
-	_, el, store := newTestServerController(t, nil)
+	ss, recorder, _ := newTestSessions(t, nil)
 	ts := httptest.NewUnstartedServer(nil)
 	baseURL := "http://" + ts.Listener.Addr().String()
-	mux := buildServerMux(cards, baseURL, nil, el, store, newTestRegistry(t), "pod-1", "uid-1", nil)
+	mux := buildServerMux(cards, baseURL, ss, recorder)
 	ts.Config = &http.Server{Handler: checkTransportPreconditions(mux)}
 	ts.Start()
 	defer ts.Close()
@@ -336,10 +333,10 @@ func TestCheckTransportPreconditions_ContentType(t *testing.T) {
 	cards := newAgentCardStore(map[string]*config.AgentCardConfig{
 		"a": {Name: "Agent A"},
 	})
-	_, el, store := newTestServerController(t, nil)
+	ss, recorder, _ := newTestSessions(t, nil)
 	ts := httptest.NewUnstartedServer(nil)
 	baseURL := "http://" + ts.Listener.Addr().String()
-	mux := buildServerMux(cards, baseURL, nil, el, store, newTestRegistry(t), "pod-1", "uid-1", nil)
+	mux := buildServerMux(cards, baseURL, ss, recorder)
 	ts.Config = &http.Server{Handler: checkTransportPreconditions(mux)}
 	ts.Start()
 	defer ts.Close()
@@ -362,10 +359,10 @@ func TestCheckTransportPreconditions_RejectsStreaming(t *testing.T) {
 	cards := newAgentCardStore(map[string]*config.AgentCardConfig{
 		"a": {Name: "Agent A"},
 	})
-	_, el, store := newTestServerController(t, nil)
+	ss, recorder, _ := newTestSessions(t, nil)
 	ts := httptest.NewUnstartedServer(nil)
 	baseURL := "http://" + ts.Listener.Addr().String()
-	mux := buildServerMux(cards, baseURL, nil, el, store, newTestRegistry(t), "pod-1", "uid-1", nil)
+	mux := buildServerMux(cards, baseURL, ss, recorder)
 	ts.Config = &http.Server{Handler: checkTransportPreconditions(mux)}
 	ts.Start()
 	defer ts.Close()

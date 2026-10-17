@@ -19,6 +19,7 @@ package harness
 import (
 	"context"
 
+	"errors"
 	"github.com/ktock/checkpointd/proto"
 )
 
@@ -30,6 +31,10 @@ type Handler interface {
 	// OnComplete is invoked when the agent finishes its current execution turn.
 	OnComplete(ctx context.Context, execID string) error
 }
+
+// ErrActorLost is wrapped by a harness's error for an actor that can never run again, such as one whose ActorTemplate was deleted.
+// Retrying can't bring such an actor back, so checkpointd fails the task that needs it and ends its session.
+var ErrActorLost = errors.New("actor lost for good")
 
 // Harness represents a service capable of starting execution sessions.
 //
@@ -43,7 +48,28 @@ type Harness interface {
 	// Start initializes a new Execution session for a conversation. config
 	// carries optional per-request configuration; it is opaque to the
 	// controller and interpreted by the harness implementation.
-	Start(ctx context.Context, conversationID string, config []byte) (Execution, error)
+	// resume is the committed state the conversation resumes from, which a harness with checkpoints checks the actor it starts against.
+	Start(ctx context.Context, conversationID string, config []byte, resume ResumePoint) (Execution, error)
+}
+
+// ResumePoint is the committed state of a conversation that a start resumes from.
+type ResumePoint struct {
+	// Committed is the checkpoint ID the conversation's last committed turn recorded, or empty when none recorded one.
+	Committed string
+	// Incarnation is the token of the process Committed captured, or empty when the turn recorded none.
+	Incarnation string
+	// Earlier holds the checkpoint IDs committed before Committed, which a resume must never return to.
+	Earlier []string
+	// Pending reports whether a turn started after Committed is still uncommitted, whose own checkpoint may be newer.
+	Pending bool
+}
+
+// Checkpoint names what a turn's checkpoint captured.
+type Checkpoint struct {
+	// ID names the checkpoint, or is empty for a harness without snapshots.
+	ID string
+	// Incarnation is the token of the process the checkpoint captured, or empty for a harness without one.
+	Incarnation string
 }
 
 // Execution represents an active interactive session with an agent or planner.
@@ -59,8 +85,9 @@ type Execution interface {
 	ID() string
 
 	// Checkpoint durably persists the state a future Start needs to resume
-	// this conversation from the turn Run just completed.
-	Checkpoint(ctx context.Context) error
+	// this conversation from the turn Run just completed, and returns the
+	// checkpoint's ID, or empty for a harness without checkpoint IDs.
+	Checkpoint(ctx context.Context) (Checkpoint, error)
 
 	// Close cleanly releases all resources associated with the execution
 	// session (e.g. connections). It carries no durability meaning -- use

@@ -20,6 +20,9 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 )
 
+// InvalidAgentResponseReason is the reason of the gRPC ErrorInfo a harness reports a turn with whose agent gave an answer a2a doesn't allow, so checkpointd fails the task instead of retrying the turn.
+const InvalidAgentResponseReason = "INVALID_AGENT_RESPONSE"
+
 // Data is everything one hop's sender produced.
 type Data struct {
 	// Message is an A2A Message.
@@ -57,6 +60,10 @@ type Envelope struct {
 	StepID string `json:"stepId,omitempty"`
 	// Reply is true when this message completes a round trip.
 	Reply bool `json:"reply,omitempty"`
+	// TaskID is the A2A task ID checkpointd assigned to the receiving agent's task, set only on hops from checkpointd.
+	TaskID a2a.TaskID `json:"taskId,omitempty"`
+	// Cancel asks the receiving agent to cancel its waiting task TaskID, which the harness runs as the agent's AgentExecutor.Cancel, as a2a-go's server does.
+	Cancel bool `json:"cancel,omitempty"`
 	// Data is what this hop actually carries.
 	Data Data `json:"data"`
 }

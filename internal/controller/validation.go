@@ -20,7 +20,9 @@ import (
 	"regexp"
 )
 
-var validIDRegex = regexp.MustCompile(`^[A-Za-z0-9\-_]+$`)
+// validIDRegex also accepts one "/" between two segments, since a kagent Agent's ID is its namespace/name.
+// It also accepts one "@" and a revision after the name, since an agent's earlier revisions keep their own harnesses.
+var validIDRegex = regexp.MustCompile(`^[A-Za-z0-9\-_]+(/[A-Za-z0-9\-_]+)?(@[A-Za-z0-9]+)?$`)
 
 // validateID checks if a harness ID contains allowed characters.
 func validateID(id string) error {
@@ -29,7 +31,7 @@ func validateID(id string) error {
 	}
 
 	if !validIDRegex.MatchString(id) {
-		return fmt.Errorf("invalid harness ID %q: must only contain A-Z, a-z, 0-9, -, and _", id)
+		return fmt.Errorf("invalid harness ID %q: must only contain A-Z, a-z, 0-9, -, and _, optionally as namespace/name", id)
 	}
 
 	return nil

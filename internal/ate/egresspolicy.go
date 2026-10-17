@@ -22,7 +22,9 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/agent-substrate/substrate/pkg/proto/ateapipb"
+	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"gopkg.in/yaml.v3"
@@ -60,22 +62,39 @@ func ParseEgressPolicy(raw []byte) (*ateapipb.EgressPolicy, error) {
 	return policy, nil
 }
 
-// CreateActorEgressPolicy gives the actor id the egress policy, naming it and placing it in the client's atespace.
-func (c *Client) CreateActorEgressPolicy(ctx context.Context, id string, policy *ateapipb.EgressPolicy) error {
+// EnsureActorEgressPolicy makes the actor id's egress policy hold policy's rules, creating it or writing it under the version it read.
+// A running actor applies an update without a restart, so a revoked destination stops without a resume.
+func (c *Client) EnsureActorEgressPolicy(ctx context.Context, id string, policy *ateapipb.EgressPolicy) error {
 	if md := policy.GetMetadata(); md.GetName() != "" && md.GetName() != egressPolicyName {
 		return fmt.Errorf("egress policy metadata.name %q must be %q", md.GetName(), egressPolicyName)
 	} else if md.GetAtespace() != "" && md.GetAtespace() != c.namespace {
 		return fmt.Errorf("egress policy metadata.atespace %q does not match the actor's atespace %q", md.GetAtespace(), c.namespace)
 	}
-	policy = proto.Clone(policy).(*ateapipb.EgressPolicy)
-	policy.Metadata = &ateapipb.ResourceMetadata{Atespace: c.namespace, Name: egressPolicyName}
+	actor := &ateapipb.ObjectRef{Atespace: c.namespace, Name: id}
 	client := ateapipb.NewControlClient(c.conn)
-	_, err := client.CreateActorEgressPolicy(ctx, &ateapipb.CreateActorEgressPolicyRequest{
-		Actor:        &ateapipb.ObjectRef{Atespace: c.namespace, Name: id},
-		EgressPolicy: policy,
-	})
-	if err != nil {
-		return fmt.Errorf("error when calling Control.CreateActorEgressPolicy: %w", err)
+	// A concurrent create or update of the same policy conflicts, so the loop reads it again.
+	for range 5 {
+		existing, err := client.GetActorEgressPolicy(ctx, &ateapipb.GetActorEgressPolicyRequest{Actor: actor, Name: egressPolicyName})
+		if err != nil && status.Code(err) != codes.NotFound {
+			return fmt.Errorf("error when calling Control.GetActorEgressPolicy: %w", err)
+		}
+		want := proto.Clone(policy).(*ateapipb.EgressPolicy)
+		switch {
+		case existing == nil:
+			want.Metadata = &ateapipb.ResourceMetadata{Atespace: c.namespace, Name: egressPolicyName}
+			_, err = client.CreateActorEgressPolicy(ctx, &ateapipb.CreateActorEgressPolicyRequest{Actor: actor, EgressPolicy: want})
+		default:
+			// The update is sent even when the read rules look equal, since a stale read's version makes Substrate refuse it and the loop reads again.
+			want.Metadata = proto.Clone(existing.GetMetadata()).(*ateapipb.ResourceMetadata)
+			_, err = client.UpdateActorEgressPolicy(ctx, &ateapipb.UpdateActorEgressPolicyRequest{Actor: actor, EgressPolicy: want})
+		}
+		if code := status.Code(err); code == codes.AlreadyExists || code == codes.Aborted {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("error when applying actor %s's egress policy: %w", id, err)
+		}
+		return nil
 	}
-	return nil
+	return fmt.Errorf("actor %s's egress policy kept changing while it was applied", id)
 }

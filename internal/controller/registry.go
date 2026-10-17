@@ -30,6 +30,15 @@ type Registry struct {
 	mu             sync.RWMutex
 	harnesses      map[string]harness.Harness
 	defaultHarness string
+	// onMiss looks for a harness that is not registered yet, and nil looks nowhere.
+	onMiss func(id string)
+}
+
+// SetMissHandler makes a lookup of a harness that is not registered call onMiss once, which may register it, before the lookup gives up.
+func (r *Registry) SetMissHandler(onMiss func(id string)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.onMiss = onMiss
 }
 
 // NewRegistry creates a new harness registry.
@@ -58,8 +67,16 @@ func (r *Registry) RegisterHarness(id string, h harness.Harness) error {
 // Harness retrieves a harness by id.
 func (r *Registry) Harness(id string) (harness.Harness, error) {
 	r.mu.RLock()
-	defer r.mu.RUnlock()
 	h, ok := r.harnesses[id]
+	onMiss := r.onMiss
+	r.mu.RUnlock()
+	if !ok && onMiss != nil {
+		// The handler registers what it finds through Replace, so it runs without the lock.
+		onMiss(id)
+		r.mu.RLock()
+		h, ok = r.harnesses[id]
+		r.mu.RUnlock()
+	}
 	if !ok {
 		return nil, fmt.Errorf("agent %q not found (its ActorTemplate may not exist, or may have been removed): %w", id, ErrHarnessNotFound)
 	}

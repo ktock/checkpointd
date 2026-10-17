@@ -15,11 +15,11 @@
 # subtest_task_state_client2b drives agent-b directly from an external client instead of through agent-a, polling and continuing across each turn.
 subtest_task_state_client2b() {
   log "sending a message directly to agent-b (external client, no agent-a involved)"
-  local out task_id tenant initial_state
+  local out task_id context_id initial_state
   out="$(a2a_cli send "$AGENT_B_URL" -o json "start")" || fail "a2a send to agent-b failed"
   task_id="$(echo "$out" | jq -r '.id // empty')"
   [[ -n "$task_id" && "$task_id" != "null" ]] || fail "a2a send to agent-b did not return a task id (output: $out)"
-  tenant="$(taskTenant "$out")"
+  context_id="$(taskContext "$out")"
   log "  task $task_id submitted"
 
   # A plain blocking SendMessage (no ReturnImmediately) waits past agent-b's
@@ -38,35 +38,35 @@ subtest_task_state_client2b() {
     || fail "agent-b's first reply has Metadata[agent-b/origin] = '$origin', want 'turn1' (full response: $out)"
 
   log "polling until agent-b reaches TaskStateInputRequired"
-  pollTaskState "$AGENT_B_URL" "$task_id" "$tenant" TASK_STATE_INPUT_REQUIRED \
+  pollTaskState "$AGENT_B_URL" "$task_id" "$context_id" TASK_STATE_INPUT_REQUIRED \
     || { dump_checkpointd_server_logs; fail "agent-b task $task_id never reached TASK_STATE_INPUT_REQUIRED (last response: $LAST_GET_OUT)"; }
   log "  agent-b reached TaskStateInputRequired"
-  checkClient2bArtifact "$task_id" "$tenant" "turn1-" "turn 2 (first InputRequired)"
+  checkClient2bArtifact "$task_id" "$context_id" "turn1-" "turn 2 (first InputRequired)"
   checkClient2bMetadata "$LAST_GET_OUT" "agent-b/origin" "turn1" "turn 2 (first InputRequired)"
 
   log "sending the first continuation message (hello) against the same task"
-  a2a_cli send "$AGENT_B_URL" -o json --task "$task_id" --tenant "$tenant" "hello" >/dev/null \
+  a2a_cli send "$AGENT_B_URL" -o json --task "$task_id" "hello" >/dev/null \
     || fail "a2a send (first continuation) to agent-b failed"
 
   log "polling until agent-b reaches TaskStateInputRequired a second time"
-  pollTaskState "$AGENT_B_URL" "$task_id" "$tenant" TASK_STATE_INPUT_REQUIRED \
+  pollTaskState "$AGENT_B_URL" "$task_id" "$context_id" TASK_STATE_INPUT_REQUIRED \
     || { dump_checkpointd_server_logs; fail "agent-b task $task_id never reached TaskStateInputRequired a second time (last response: $LAST_GET_OUT)"; }
   log "  agent-b reached TaskStateInputRequired a second time"
   # Turn 3 appended a second chunk to the artifact and a second Metadata key alongside turn 1's.
-  checkClient2bArtifact "$task_id" "$tenant" "turn1-turn3-" "turn 3 (second InputRequired)"
+  checkClient2bArtifact "$task_id" "$context_id" "turn1-turn3-" "turn 3 (second InputRequired)"
   checkClient2bMetadata "$LAST_GET_OUT" "agent-b/origin" "turn1" "turn 3 (second InputRequired)"
   checkClient2bMetadata "$LAST_GET_OUT" "agent-b/turn3" "seen" "turn 3 (second InputRequired)"
 
   log "sending the second continuation message (world) against the same task"
-  a2a_cli send "$AGENT_B_URL" -o json --task "$task_id" --tenant "$tenant" "world" >/dev/null \
+  a2a_cli send "$AGENT_B_URL" -o json --task "$task_id" "world" >/dev/null \
     || fail "a2a send (second continuation) to agent-b failed"
 
-  pollTaskState "$AGENT_B_URL" "$task_id" "$tenant" TASK_STATE_COMPLETED \
+  pollTaskState "$AGENT_B_URL" "$task_id" "$context_id" TASK_STATE_COMPLETED \
     || { dump_checkpointd_server_logs; fail "agent-b task $task_id never reached TASK_STATE_COMPLETED (last response: $LAST_GET_OUT)"; }
   # Retried, since status.state can reach COMPLETED slightly before status.message settles.
   local final_out final_data i
   for i in $(seq 1 15); do
-    final_out="$(a2a_cli get task "$AGENT_B_URL" "$task_id" --tenant "$tenant" -o json 2>/dev/null)" || true
+    final_out="$(a2a_cli get task "$AGENT_B_URL" "$task_id" -o json 2>/dev/null)" || true
     final_data="$(echo "$final_out" | jq -r '.status.message.parts[0].data.data // empty')"
     [[ -n "$final_data" ]] && break
     sleep 1
@@ -75,7 +75,7 @@ subtest_task_state_client2b() {
     || fail "agent-b's own final data = '$final_data', want 'B received: world' (full response: $final_out)"
   log "  agent-b completed with the correct data: $final_data"
   # Turn 4 touches neither the artifact nor Metadata, yet both must still carry forward unchanged.
-  checkClient2bArtifact "$task_id" "$tenant" "turn1-turn3-" "turn 4 (Completed)"
+  checkClient2bArtifact "$task_id" "$context_id" "turn1-turn3-" "turn 4 (Completed)"
   checkClient2bMetadata "$final_out" "agent-b/origin" "turn1" "turn 4 (Completed)"
   checkClient2bMetadata "$final_out" "agent-b/turn3" "seen" "turn 4 (Completed)"
   log "  Artifacts and Metadata both correctly preserved across all turns"
@@ -83,9 +83,9 @@ subtest_task_state_client2b() {
 
 # checkClient2bArtifact confirms task_id's Task carries exactly one artifact, under "b-notes", whose Parts join into wantText.
 checkClient2bArtifact() {
-  local task_id=$1 tenant=$2 want_text=$3 label=$4
+  local task_id=$1 context_id=$2 want_text=$3 label=$4
   local task got
-  task="$(taskWithArtifacts "$AGENT_B_URL" "$task_id" "$tenant")" \
+  task="$(taskWithArtifacts "$AGENT_B_URL" "$task_id" "$context_id")" \
     || { dump_checkpointd_server_logs; fail "$label: could not fetch task $task_id with artifacts (a2a list tasks --with-artifacts)"; }
   local count
   count="$(echo "$task" | jq '.artifacts | length')"

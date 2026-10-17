@@ -678,3 +678,29 @@ def test_run_turn_rejects_conversation_id_before_creating_save_dir(mock_config, 
         assert list(tmp_path.iterdir()) == []
 
     asyncio.run(_run())
+
+
+def test_claim_incarnation(monkeypatch, tmp_path):
+    """A process adopts only the first token it is offered, and an empty claim only asks."""
+    import python.antigravity.harness_server as harness_server
+
+    monkeypatch.setattr(harness_server, "_incarnation", "")
+
+    async def _run():
+        cfg = LocalAgentConfig(system_instructions="incarnation stub")
+        server = grpc.aio.server()
+        ax_pb2_grpc.add_HarnessServiceServicer_to_server(AntigravityHarnessServiceServicer(cfg, tmp_path), server)
+        port = server.add_insecure_port("localhost:0")
+        await server.start()
+        try:
+            async with grpc.aio.insecure_channel(f"localhost:{port}") as channel:
+                stub = ax_pb2_grpc.HarnessServiceStub(channel)
+                held = []
+                for token in ["", "token-1", "token-2"]:
+                    resp = await stub.ClaimIncarnation(ax_pb2.ClaimIncarnationRequest(token=token))
+                    held.append(resp.token)
+                assert held == ["", "token-1", "token-1"]
+        finally:
+            await server.stop(0)
+
+    asyncio.run(_run())

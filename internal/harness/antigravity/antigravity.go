@@ -121,7 +121,7 @@ func (h *AntigravityHarness) Stop() error {
 }
 
 // Start implements Harness.Start.
-func (h *AntigravityHarness) Start(ctx context.Context, conversationID string, config []byte) (harness.Execution, error) {
+func (h *AntigravityHarness) Start(ctx context.Context, conversationID string, config []byte, resume harness.ResumePoint) (harness.Execution, error) {
 	return &antigravityExecution{
 		harness:        h,
 		conversationID: conversationID,
@@ -221,8 +221,8 @@ func (e *antigravityExecution) Run(ctx context.Context, handler harness.Handler)
 }
 
 // Checkpoint implements Execution.Checkpoint. Unimplemented on Antigravity(TODO).
-func (e *antigravityExecution) Checkpoint(ctx context.Context) error {
-	return fmt.Errorf("unimplemented")
+func (e *antigravityExecution) Checkpoint(ctx context.Context) (harness.Checkpoint, error) {
+	return harness.Checkpoint{}, fmt.Errorf("unimplemented")
 }
 
 // Close implements Execution.Close.

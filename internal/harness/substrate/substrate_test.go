@@ -18,25 +18,37 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"errors"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/agent-substrate/substrate/pkg/proto/ateapipb"
 	"github.com/ktock/checkpointd/internal/ate"
 	"github.com/ktock/checkpointd/internal/harness"
 	"github.com/ktock/checkpointd/internal/harness/harnesstest"
+	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
 	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
+	protolib "google.golang.org/protobuf/proto"
 )
 
 var substrateAgentConfig = []byte(`{"model":"gemini-2.5-pro"}`)
@@ -168,10 +180,11 @@ func newTestSubstrateHarness(t *testing.T, ctrlAddr, harnessAddr string) *Substr
 		t.Fatalf("failed to create ate client: %v", err)
 	}
 	return &SubstrateHarness{
-		harnessID: "antigravity",
-		ateClient: client,
-		port:      port,
-		dialOpts:  []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())},
+		harnessID:    "antigravity",
+		ateClient:    client,
+		port:         port,
+		dialOpts:     []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())},
+		incarnations: newTestIncarnations(t),
 	}
 }
 
@@ -186,7 +199,7 @@ func TestSubstrateHarness_StartAndRun(t *testing.T) {
 	h := newTestSubstrateHarness(t, harnesstest.StartControlServer(t, ctrl), harnesstest.StartHarnessServer(t, srv))
 
 	ctx := context.Background()
-	exec, err := h.Start(ctx, "conv-1", substrateAgentConfig)
+	exec, err := h.Start(ctx, "conv-1", substrateAgentConfig, harness.ResumePoint{})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -229,7 +242,7 @@ func TestSubstrateHarness_StartAndRun(t *testing.T) {
 	}
 
 	// Checkpoint suspends the actor.
-	if err := exec.Checkpoint(ctx); err != nil {
+	if _, err := exec.Checkpoint(ctx); err != nil {
 		t.Fatalf("Checkpoint: %v", err)
 	}
 	if _, _, suspend = ctrl.Calls(); !slices.Equal(suspend, want) {
@@ -257,7 +270,7 @@ func TestSubstrateHarness_CheckpointDetectsSilentNonAdvance(t *testing.T) {
 	h := newTestSubstrateHarness(t, harnesstest.StartControlServer(t, ctrl), harnesstest.StartHarnessServer(t, &harnesstest.MockHarnessServer{}))
 
 	ctx := context.Background()
-	exec, err := h.Start(ctx, "conv-1", substrateAgentConfig)
+	exec, err := h.Start(ctx, "conv-1", substrateAgentConfig, harness.ResumePoint{})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -270,37 +283,25 @@ func TestSubstrateHarness_CheckpointDetectsSilentNonAdvance(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 
-	if err := exec.Checkpoint(ctx); err == nil {
+	if _, err := exec.Checkpoint(ctx); err == nil {
 		t.Fatal("Checkpoint: got nil error, want one -- SuspendActor reported success but the external snapshot never advanced, which must fail this turn rather than let the caller commit it as durable")
 	}
 }
 
-func TestSubstrateHarness_CreateAlreadyExistsTolerated(t *testing.T) {
+// TestSubstrateHarness_CreateOfAnExistingActorIsRetried confirms a create that finds the actor already there, after a stale read of it as missing, neither resumes it nor reports it lost, so the next attempt takes the existing actor's path.
+func TestSubstrateHarness_CreateOfAnExistingActorIsRetried(t *testing.T) {
 	ctrl := &harnesstest.MockControlServer{
 		ResumeIP:  "127.0.0.1",
 		CreateErr: status.Error(codes.AlreadyExists, "exists"),
 	}
 	h := newTestSubstrateHarness(t, harnesstest.StartControlServer(t, ctrl), harnesstest.StartHarnessServer(t, &harnesstest.MockHarnessServer{}))
 
-	ctx := context.Background()
-	exec, err := h.Start(ctx, "conv-1", substrateAgentConfig)
-	if err != nil {
-		t.Fatalf("Start should tolerate AlreadyExists: %v", err)
+	_, err := h.Start(context.Background(), "conv-1", substrateAgentConfig, harness.ResumePoint{Committed: "snap-1"})
+	if err == nil || errors.Is(err, harness.ErrActorLost) {
+		t.Fatalf("Start = %v, want a retryable error", err)
 	}
-	t.Cleanup(func() { _ = exec.Close(ctx) })
-
-	if err := exec.Queue(ctx, harnesstest.UserStep("hi")); err != nil {
-		t.Fatalf("Queue: %v", err)
-	}
-	handler := &harnesstest.MockHandler{}
-	if err := exec.Run(ctx, handler); err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	if !handler.IsDone() {
-		t.Error("handler did not complete")
-	}
-	if _, resume, _ := ctrl.Calls(); !slices.Equal(resume, []string{"conv-1"}) {
-		t.Errorf("resume=%v, want [conv-1]", resume)
+	if _, resume, _ := ctrl.Calls(); len(resume) != 0 {
+		t.Errorf("resume = %v, want none for an actor read as missing", resume)
 	}
 }
 
@@ -308,7 +309,7 @@ func TestSubstrateHarness_ResumeNoWorkerIP(t *testing.T) {
 	ctrl := &harnesstest.MockControlServer{ResumeIP: ""} // empty AteomPodIp
 	h := newTestSubstrateHarness(t, harnesstest.StartControlServer(t, ctrl), harnesstest.StartHarnessServer(t, &harnesstest.MockHarnessServer{}))
 
-	_, err := h.Start(context.Background(), "conv-1", substrateAgentConfig)
+	_, err := h.Start(context.Background(), "conv-1", substrateAgentConfig, harness.ResumePoint{})
 	if err == nil {
 		t.Fatal("expected error for empty worker IP, got nil")
 	}
@@ -321,7 +322,7 @@ func TestSubstrateHarness_ResumeNilActor(t *testing.T) {
 	ctrl := &harnesstest.MockControlServer{ResumeNilActor: true}
 	h := newTestSubstrateHarness(t, harnesstest.StartControlServer(t, ctrl), harnesstest.StartHarnessServer(t, &harnesstest.MockHarnessServer{}))
 
-	_, err := h.Start(context.Background(), "conv-1", substrateAgentConfig)
+	_, err := h.Start(context.Background(), "conv-1", substrateAgentConfig, harness.ResumePoint{})
 	if err == nil {
 		t.Fatal("expected error for nil actor, got nil")
 	}
@@ -352,7 +353,7 @@ func TestSubstrateHarness_RecoversFromCrashedActor(t *testing.T) {
 	h := newTestSubstrateHarness(t, harnesstest.StartControlServer(t, ctrl), harnesstest.StartHarnessServer(t, &harnesstest.MockHarnessServer{}))
 
 	ctx := context.Background()
-	exec, err := h.Start(ctx, "conv-1", substrateAgentConfig)
+	exec, err := h.Start(ctx, "conv-1", substrateAgentConfig, harness.ResumePoint{})
 	if err != nil {
 		t.Fatalf("Start should recover from CRASHED and succeed: %v", err)
 	}
@@ -371,7 +372,7 @@ func TestSubstrateHarness_RecoversFromCrashedActor(t *testing.T) {
 	if create, _, _ := ctrl.Calls(); len(create) != 0 {
 		t.Errorf("CreateActor calls = %v, want none because the same actor is reverted in place", create)
 	}
-	if got := ctrl.ExternalSnapshotURI("conv-1"); got != "snap-before-crash" {
+	if got := ctrl.SnapshotID("conv-1"); got != "snap-before-crash" {
 		t.Errorf("external snapshot = %q, want the crashed actor's own last snapshot", got)
 	}
 	runTurn(t, ctx, exec)
@@ -384,7 +385,7 @@ func TestSubstrateHarness_RecoversFromCrashedActor_NoPriorSnapshot(t *testing.T)
 	h := newTestSubstrateHarness(t, harnesstest.StartControlServer(t, ctrl), harnesstest.StartHarnessServer(t, &harnesstest.MockHarnessServer{}))
 
 	ctx := context.Background()
-	exec, err := h.Start(ctx, "conv-1", substrateAgentConfig)
+	exec, err := h.Start(ctx, "conv-1", substrateAgentConfig, harness.ResumePoint{})
 	if err != nil {
 		t.Fatalf("Start should revert the snapshot-less actor and succeed: %v", err)
 	}
@@ -407,7 +408,7 @@ func TestSubstrateHarness_RecoversFromInterruptedRevert(t *testing.T) {
 	h := newTestSubstrateHarness(t, harnesstest.StartControlServer(t, ctrl), harnesstest.StartHarnessServer(t, &harnesstest.MockHarnessServer{}))
 
 	ctx := context.Background()
-	exec, err := h.Start(ctx, "conv-1", substrateAgentConfig)
+	exec, err := h.Start(ctx, "conv-1", substrateAgentConfig, harness.ResumePoint{})
 	if err != nil {
 		t.Fatalf("Start should re-enter the interrupted revert and succeed: %v", err)
 	}
@@ -425,7 +426,7 @@ func TestSubstrateHarness_RevertFailureIsRetryable(t *testing.T) {
 	ctrl.SetCrashed("conv-1", "snap-before-crash")
 	h := newTestSubstrateHarness(t, harnesstest.StartControlServer(t, ctrl), harnesstest.StartHarnessServer(t, &harnesstest.MockHarnessServer{}))
 
-	_, err := h.Start(context.Background(), "conv-1", substrateAgentConfig)
+	_, err := h.Start(context.Background(), "conv-1", substrateAgentConfig, harness.ResumePoint{})
 	if err == nil {
 		t.Fatal("Start should report the failed revert, got nil")
 	}
@@ -444,7 +445,7 @@ func TestSubstrateHarness_RecoversFromStuckSuspending(t *testing.T) {
 	h := newTestSubstrateHarness(t, harnesstest.StartControlServer(t, ctrl), harnesstest.StartHarnessServer(t, &harnesstest.MockHarnessServer{}))
 
 	ctx := context.Background()
-	exec, err := h.Start(ctx, "conv-1", substrateAgentConfig)
+	exec, err := h.Start(ctx, "conv-1", substrateAgentConfig, harness.ResumePoint{})
 	if err != nil {
 		t.Fatalf("Start should re-enter the stuck suspend and then resume successfully: %v", err)
 	}
@@ -463,7 +464,7 @@ func TestSubstrateHarness_RecoversFromStuckSuspending(t *testing.T) {
 	runTurn(t, ctx, exec)
 }
 
-// TestSubstrateHarness_RecoversFromStuckSuspending_ResuspendFails confirms a suspend that cannot be re-entered is forced to CRASHED via its worker and then reverted.
+// TestSubstrateHarness_RecoversFromStuckSuspending_ResuspendFails confirms a suspend that fails again is retried without touching the worker, and reverted once Substrate crashed the actor.
 func TestSubstrateHarness_RecoversFromStuckSuspending_ResuspendFails(t *testing.T) {
 	ctrl := &harnesstest.MockControlServer{ResumeIP: "127.0.0.1"}
 	ctrl.SetSuspendingWithWorker("conv-1", "snap-before-stuck-suspend", "worker-with-wedged-sandbox")
@@ -471,26 +472,27 @@ func TestSubstrateHarness_RecoversFromStuckSuspending_ResuspendFails(t *testing.
 	h := newTestSubstrateHarness(t, harnesstest.StartControlServer(t, ctrl), harnesstest.StartHarnessServer(t, &harnesstest.MockHarnessServer{}))
 
 	ctx := context.Background()
-	exec, err := h.Start(ctx, "conv-1", substrateAgentConfig)
+	if _, err := h.Start(ctx, "conv-1", substrateAgentConfig, harness.ResumePoint{}); err == nil || !strings.Contains(err.Error(), "stuck SUSPENDING") {
+		t.Fatalf("Start error = %v, want the failed suspend retried", err)
+	}
+	if got := ctrl.DeleteWorkerCalls(); len(got) != 0 {
+		t.Errorf("DeleteWorker calls = %v, want none, since the worker may host other actors", got)
+	}
+	if _, _, revert := ctrl.CrashRecoveryCalls(); len(revert) != 0 {
+		t.Errorf("RevertActor calls = %v, want none while the actor is SUSPENDING", revert)
+	}
+
+	// Substrate crashes an actor whose atelet failed a call for good, and the next attempt reverts it.
+	ctrl.SetCrashed("conv-1", "snap-before-stuck-suspend")
+	exec, err := h.Start(ctx, "conv-1", substrateAgentConfig, harness.ResumePoint{})
 	if err != nil {
-		t.Fatalf("Start should fall back to reverting the actor when re-suspending itself fails: %v", err)
+		t.Fatalf("Start of the crashed actor = %v, want it reverted and started", err)
 	}
 	t.Cleanup(func() { _ = exec.Close(ctx) })
-
-	if _, _, suspendCalls := ctrl.Calls(); !slices.Equal(suspendCalls, []string{"conv-1"}) {
-		t.Errorf("SuspendActor calls = %v, want [conv-1] (one attempt to re-enter the stuck suspend)", suspendCalls)
-	}
-	if got := ctrl.DeleteWorkerCalls(); !slices.Equal(got, []string{"worker-with-wedged-sandbox"}) {
-		t.Errorf("DeleteWorker calls = %v, want [worker-with-wedged-sandbox] (forcing the actor to CRASHED)", got)
-	}
-	_, del, revert := ctrl.CrashRecoveryCalls()
-	if !slices.Equal(revert, []string{"conv-1"}) {
+	if _, _, revert := ctrl.CrashRecoveryCalls(); !slices.Equal(revert, []string{"conv-1"}) {
 		t.Errorf("RevertActor calls = %v, want [conv-1]", revert)
 	}
-	if len(del) != 0 {
-		t.Errorf("DeleteActor calls = %v, want none", del)
-	}
-	if got := ctrl.ExternalSnapshotURI("conv-1"); got != "snap-before-stuck-suspend" {
+	if got := ctrl.SnapshotID("conv-1"); got != "snap-before-stuck-suspend" {
 		t.Errorf("external snapshot = %q, want the actor's own last completed checkpoint", got)
 	}
 	runTurn(t, ctx, exec)
@@ -504,7 +506,7 @@ func TestSubstrateHarness_RecoversFromStuckSuspending_AbortedNotReverted(t *test
 	h := newTestSubstrateHarness(t, harnesstest.StartControlServer(t, ctrl), harnesstest.StartHarnessServer(t, &harnesstest.MockHarnessServer{}))
 
 	ctx := context.Background()
-	if _, err := h.Start(ctx, "conv-1", substrateAgentConfig); err == nil {
+	if _, err := h.Start(ctx, "conv-1", substrateAgentConfig, harness.ResumePoint{}); err == nil {
 		t.Fatal("Start should report the still-in-flight original suspend as a retryable error, not succeed")
 	}
 
@@ -518,33 +520,35 @@ func TestSubstrateHarness_RecoversFromStuckSuspending_AbortedNotReverted(t *test
 	if got := ctrl.DeleteWorkerCalls(); len(got) != 0 {
 		t.Errorf("DeleteWorker calls = %v, want none because the original suspend may still complete", got)
 	}
-	if got := ctrl.ExternalSnapshotURI("conv-1"); got != "snap-before-still-in-flight-suspend" {
+	if got := ctrl.SnapshotID("conv-1"); got != "snap-before-still-in-flight-suspend" {
 		t.Errorf("external snapshot = %q, want it unchanged", got)
 	}
 }
 
-// TestSubstrateHarness_DeletingActorWithWorkerIsDeletedThenRetried confirms a DELETING actor holding a worker is released from it and deleted, and that the next attempt starts from a fresh actor.
+// TestSubstrateHarness_DeletingActorWithWorkerIsDeletedThenRetried confirms a DELETING actor still holding a worker is retried without touching the worker, and is deleted and started fresh once Substrate released it.
 func TestSubstrateHarness_DeletingActorWithWorkerIsDeletedThenRetried(t *testing.T) {
 	ctrl := &harnesstest.MockControlServer{ResumeIP: "127.0.0.1"}
 	ctrl.SetDeletingWithWorker("conv-1", "snap-before-stuck-delete", "worker-with-wedged-sandbox")
 	h := newTestSubstrateHarness(t, harnesstest.StartControlServer(t, ctrl), harnesstest.StartHarnessServer(t, &harnesstest.MockHarnessServer{}))
 
 	ctx := context.Background()
-	if _, err := h.Start(ctx, "conv-1", substrateAgentConfig); err == nil || !strings.Contains(err.Error(), "retry") {
-		t.Fatalf("first Start error = %v, want a retryable one after finishing the deletion", err)
+	if _, err := h.Start(ctx, "conv-1", substrateAgentConfig, harness.ResumePoint{}); err == nil {
+		t.Fatal("Start of a DELETING actor whose worker holds it = nil, want a retry")
 	}
-	if got := ctrl.DeleteWorkerCalls(); !slices.Equal(got, []string{"worker-with-wedged-sandbox"}) {
-		t.Errorf("DeleteWorker calls = %v, want [worker-with-wedged-sandbox]", got)
-	}
-	_, del, revert := ctrl.CrashRecoveryCalls()
-	if !slices.Equal(del, []string{"conv-1"}) || len(revert) != 0 {
-		t.Errorf("DeleteActor calls = %v, RevertActor calls = %v, want [conv-1] and none", del, revert)
-	}
-	if create, resume, _ := ctrl.Calls(); len(create) != 0 || len(resume) != 0 {
-		t.Errorf("the failing attempt must not create or resume anything: create=%v resume=%v", create, resume)
+	if got := ctrl.DeleteWorkerCalls(); len(got) != 0 {
+		t.Errorf("DeleteWorker calls = %v, want none, since the worker may host other actors", got)
 	}
 
-	exec, err := h.Start(ctx, "conv-1", substrateAgentConfig)
+	// Substrate releases the worker once it is gone, and the deletion then finishes.
+	ctrl.SetDeleting("conv-1", "snap-before-stuck-delete")
+	if _, err := h.Start(ctx, "conv-1", substrateAgentConfig, harness.ResumePoint{}); err == nil || !strings.Contains(err.Error(), "retry") {
+		t.Fatalf("Start error = %v, want a retryable one after finishing the deletion", err)
+	}
+	if create, resume, _ := ctrl.Calls(); len(create) != 0 || len(resume) != 0 {
+		t.Errorf("finishing the deletion must not create or resume anything: create=%v resume=%v", create, resume)
+	}
+
+	exec, err := h.Start(ctx, "conv-1", substrateAgentConfig, harness.ResumePoint{})
 	if err != nil {
 		t.Fatalf("retried Start should create a fresh actor and succeed: %v", err)
 	}
@@ -562,7 +566,7 @@ func TestSubstrateHarness_DeletingActorWithoutWorkerIsDeletedThenRetried(t *test
 	h := newTestSubstrateHarness(t, harnesstest.StartControlServer(t, ctrl), harnesstest.StartHarnessServer(t, &harnesstest.MockHarnessServer{}))
 
 	ctx := context.Background()
-	if _, err := h.Start(ctx, "conv-1", substrateAgentConfig); err == nil || !strings.Contains(err.Error(), "retry") {
+	if _, err := h.Start(ctx, "conv-1", substrateAgentConfig, harness.ResumePoint{}); err == nil || !strings.Contains(err.Error(), "retry") {
 		t.Fatalf("first Start error = %v, want a retryable one after finishing the deletion", err)
 	}
 	_, del, revert := ctrl.CrashRecoveryCalls()
@@ -570,7 +574,7 @@ func TestSubstrateHarness_DeletingActorWithoutWorkerIsDeletedThenRetried(t *test
 		t.Errorf("delete=%v revert=%v deleteWorker=%v, want [conv-1] and none", del, revert, ctrl.DeleteWorkerCalls())
 	}
 
-	exec, err := h.Start(ctx, "conv-1", substrateAgentConfig)
+	exec, err := h.Start(ctx, "conv-1", substrateAgentConfig, harness.ResumePoint{})
 	if err != nil {
 		t.Fatalf("retried Start should create a fresh actor and succeed: %v", err)
 	}
@@ -578,16 +582,16 @@ func TestSubstrateHarness_DeletingActorWithoutWorkerIsDeletedThenRetried(t *test
 	runTurn(t, ctx, exec)
 }
 
-// TestSubstrateHarness_StuckSuspendingWithoutWorkerIsReportedNotReverted confirms a SUSPENDING actor with no worker to release is retried rather than sent to a revert Substrate would reject.
+// TestSubstrateHarness_StuckSuspendingWithoutWorkerIsReportedNotReverted confirms a SUSPENDING actor whose suspend fails is retried rather than sent to a revert Substrate would reject.
 func TestSubstrateHarness_StuckSuspendingWithoutWorkerIsReportedNotReverted(t *testing.T) {
 	ctrl := &harnesstest.MockControlServer{ResumeIP: "127.0.0.1"}
 	ctrl.SetSuspending("conv-1", "snap-before-stuck-suspend")
 	ctrl.SuspendErr = status.Error(codes.Unknown, "while running `runsc checkpoint`: exit status 128")
 	h := newTestSubstrateHarness(t, harnesstest.StartControlServer(t, ctrl), harnesstest.StartHarnessServer(t, &harnesstest.MockHarnessServer{}))
 
-	_, err := h.Start(context.Background(), "conv-1", substrateAgentConfig)
-	if err == nil || !strings.Contains(err.Error(), "without a worker") {
-		t.Fatalf("Start error = %v, want one explaining there is no worker to release", err)
+	_, err := h.Start(context.Background(), "conv-1", substrateAgentConfig, harness.ResumePoint{})
+	if err == nil || !strings.Contains(err.Error(), "stuck SUSPENDING") {
+		t.Fatalf("Start error = %v, want the failed suspend retried", err)
 	}
 	if _, _, revert := ctrl.CrashRecoveryCalls(); len(revert) != 0 {
 		t.Errorf("RevertActor calls = %v, want none", revert)
@@ -597,7 +601,7 @@ func TestSubstrateHarness_StuckSuspendingWithoutWorkerIsReportedNotReverted(t *t
 	}
 }
 
-// TestSubstrateHarness_RecoversFromUnreachableRunningWorker confirms a RUNNING actor with an unreachable worker is force-crashed on the first Start and reverted on the retry.
+// TestSubstrateHarness_RecoversFromUnreachableRunningWorker confirms a RUNNING actor whose harness is unreachable is reverted in place on the first Start, without touching its worker, and resumed on the retry.
 func TestSubstrateHarness_RecoversFromUnreachableRunningWorker(t *testing.T) {
 	ctrl := &harnesstest.MockControlServer{
 		// 127.0.0.2 is unreachable because the mock harness server only binds 127.0.0.1.
@@ -611,32 +615,28 @@ func TestSubstrateHarness_RecoversFromUnreachableRunningWorker(t *testing.T) {
 	h.healthCheckTimeout = 500 * time.Millisecond
 
 	ctx := context.Background()
-
-	// Attempt 1 force-releases the dead worker and reports failure, and the relay's own backoff drives attempt 2.
-	if _, err := h.Start(ctx, "conv-1", substrateAgentConfig); err == nil {
-		t.Fatal("Start (attempt 1) should report the unreachable worker as failed, not silently succeed")
+	if _, err := h.Start(ctx, "conv-1", substrateAgentConfig, harness.ResumePoint{}); err == nil {
+		t.Fatal("Start (attempt 1) should report the unreachable actor as failed, not silently succeed")
 	}
-	if got := ctrl.DeleteWorkerCalls(); !slices.Equal(got, []string{"worker-with-dead-guest"}) {
-		t.Errorf("DeleteWorker calls = %v, want [worker-with-dead-guest]", got)
+	if got := ctrl.DeleteWorkerCalls(); len(got) != 0 {
+		t.Errorf("DeleteWorker calls = %v, want none, since the worker may host other actors", got)
 	}
-	if got := ctrl.ActorState("conv-1"); got != ateapipb.ActorState_ACTOR_STATE_CRASHED {
-		t.Errorf("actor state after attempt 1 = %s, want CRASHED", got)
-	}
-
-	exec, err := h.Start(ctx, "conv-1", substrateAgentConfig)
-	if err != nil {
-		t.Fatalf("Start (attempt 2) should revert the now-CRASHED actor and succeed: %v", err)
-	}
-	t.Cleanup(func() { _ = exec.Close(context.Background()) })
-
-	_, del, revert := ctrl.CrashRecoveryCalls()
-	if !slices.Equal(revert, []string{"conv-1"}) {
+	if _, _, revert := ctrl.CrashRecoveryCalls(); !slices.Equal(revert, []string{"conv-1"}) {
 		t.Errorf("RevertActor calls = %v, want [conv-1]", revert)
 	}
-	if len(del) != 0 {
+	if got := ctrl.ActorState("conv-1"); got != ateapipb.ActorState_ACTOR_STATE_SUSPENDED {
+		t.Errorf("actor state after attempt 1 = %s, want SUSPENDED at its last checkpoint", got)
+	}
+
+	exec, err := h.Start(ctx, "conv-1", substrateAgentConfig, harness.ResumePoint{})
+	if err != nil {
+		t.Fatalf("Start (attempt 2) should resume the reverted actor: %v", err)
+	}
+	t.Cleanup(func() { _ = exec.Close(context.Background()) })
+	if _, del, _ := ctrl.CrashRecoveryCalls(); len(del) != 0 {
 		t.Errorf("DeleteActor calls = %v, want none", del)
 	}
-	if got := ctrl.ExternalSnapshotURI("conv-1"); got != "snap-before-worker-died" {
+	if got := ctrl.SnapshotID("conv-1"); got != "snap-before-worker-died" {
 		t.Errorf("external snapshot = %q, want the actor's own last snapshot", got)
 	}
 	runTurn(t, ctx, exec)
@@ -648,7 +648,7 @@ func TestSubstrateHarness_FreshActorSkipsRecovery(t *testing.T) {
 	h := newTestSubstrateHarness(t, harnesstest.StartControlServer(t, ctrl), harnesstest.StartHarnessServer(t, &harnesstest.MockHarnessServer{}))
 
 	ctx := context.Background()
-	exec, err := h.Start(ctx, "conv-1", substrateAgentConfig)
+	exec, err := h.Start(ctx, "conv-1", substrateAgentConfig, harness.ResumePoint{})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -669,7 +669,7 @@ func TestSubstrateHarness_CrashDuringConnectionRetryStillRecovers(t *testing.T) 
 	h := newTestSubstrateHarness(t, harnesstest.StartControlServer(t, ctrl), harnesstest.StartHarnessServer(t, &harnesstest.MockHarnessServer{}))
 	ctx := context.Background()
 
-	if _, err := h.Start(ctx, "conv-1", substrateAgentConfig); err == nil {
+	if _, err := h.Start(ctx, "conv-1", substrateAgentConfig, harness.ResumePoint{}); err == nil {
 		t.Fatal("Start should have failed on the transient connection error")
 	} else if !strings.Contains(err.Error(), "upstream request timeout") {
 		t.Errorf("error = %v, want it to mention the transient failure", err)
@@ -682,13 +682,13 @@ func TestSubstrateHarness_CrashDuringConnectionRetryStillRecovers(t *testing.T) 
 	ctrl.ResumeErr = nil
 	ctrl.SetCrashed("conv-1", "snap-before-crash")
 
-	exec, err := h.Start(ctx, "conv-1", substrateAgentConfig)
+	exec, err := h.Start(ctx, "conv-1", substrateAgentConfig, harness.ResumePoint{})
 	if err != nil {
 		t.Fatalf("Start (retry) should recover from CRASHED and succeed: %v", err)
 	}
 	t.Cleanup(func() { _ = exec.Close(ctx) })
 
-	if got := ctrl.ExternalSnapshotURI("conv-1"); got != "snap-before-crash" {
+	if got := ctrl.SnapshotID("conv-1"); got != "snap-before-crash" {
 		t.Errorf("recovered actor's external snapshot = %q, want %q", got, "snap-before-crash")
 	}
 	runTurn(t, ctx, exec)
@@ -697,10 +697,10 @@ func TestSubstrateHarness_CrashDuringConnectionRetryStillRecovers(t *testing.T) 
 // TestSubstrateHarness_ResumeUnrecognizedState_ReportsRetryableError confirms resumeActor declines to guess a recovery for a state it does not recognize.
 func TestSubstrateHarness_ResumeUnrecognizedState_ReportsRetryableError(t *testing.T) {
 	ctrl := &harnesstest.MockControlServer{ResumeIP: "127.0.0.1"}
-	ctrl.SetPausing("conv-1", "")
+	ctrl.SetUnspecified("conv-1", "")
 	h := newTestSubstrateHarness(t, harnesstest.StartControlServer(t, ctrl), harnesstest.StartHarnessServer(t, &harnesstest.MockHarnessServer{}))
 
-	_, err := h.Start(context.Background(), "conv-1", substrateAgentConfig)
+	_, err := h.Start(context.Background(), "conv-1", substrateAgentConfig, harness.ResumePoint{})
 	if err == nil {
 		t.Fatal("expected Start to fail, got nil")
 	}
@@ -728,7 +728,7 @@ func TestSubstrateHarness_ResumeRetriesResumingActor(t *testing.T) {
 	h := newTestSubstrateHarness(t, harnesstest.StartControlServer(t, ctrl), harnesstest.StartHarnessServer(t, &harnesstest.MockHarnessServer{}))
 
 	ctx := context.Background()
-	exec, err := h.Start(ctx, "conv-1", substrateAgentConfig)
+	exec, err := h.Start(ctx, "conv-1", substrateAgentConfig, harness.ResumePoint{})
 	if err != nil {
 		t.Fatalf("Start should retry the RESUMING actor and then resume successfully: %v", err)
 	}
@@ -746,7 +746,7 @@ func TestSubstrateHarness_HarnessFailedFrame(t *testing.T) {
 	h := newTestSubstrateHarness(t, harnesstest.StartControlServer(t, ctrl), harnesstest.StartHarnessServer(t, srv))
 
 	ctx := context.Background()
-	exec, err := h.Start(ctx, "conv-1", substrateAgentConfig)
+	exec, err := h.Start(ctx, "conv-1", substrateAgentConfig, harness.ResumePoint{})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -768,6 +768,12 @@ func fakeRouter(t *testing.T, status string) (addr string, got <-chan *http.Requ
 	if err != nil {
 		t.Fatal(err)
 	}
+	return serveFakeRouter(t, lis, status)
+}
+
+// serveFakeRouter answers one CONNECT request on lis with status, and records it.
+func serveFakeRouter(t *testing.T, lis net.Listener, status string) (addr string, got <-chan *http.Request) {
+	t.Helper()
 	t.Cleanup(func() { _ = lis.Close() })
 	reqs := make(chan *http.Request, 1)
 	go func() {
@@ -790,7 +796,7 @@ func fakeRouter(t *testing.T, status string) (addr string, got <-chan *http.Requ
 // TestDialThroughRouter_NamesTheActorInTheHeader confirms the CONNECT request routes on the target-actor header and carries the port in its authority.
 func TestDialThroughRouter_NamesTheActorInTheHeader(t *testing.T) {
 	addr, got := fakeRouter(t, "200 OK")
-	conn, err := dialThroughRouter(context.Background(), addr, "my-atespace", "conv-1", "8080")
+	conn, err := dialThroughRouter(context.Background(), addr, nil, "my-atespace", "conv-1", "8080")
 	if err != nil {
 		t.Fatalf("dialThroughRouter: %v", err)
 	}
@@ -811,7 +817,7 @@ func TestDialThroughRouter_NamesTheActorInTheHeader(t *testing.T) {
 // TestDialThroughRouter_ReportsARejectedTunnel confirms a non-2xx CONNECT response is an error naming the status.
 func TestDialThroughRouter_ReportsARejectedTunnel(t *testing.T) {
 	addr, _ := fakeRouter(t, "404 Not Found")
-	_, err := dialThroughRouter(context.Background(), addr, "my-atespace", "conv-1", "8080")
+	_, err := dialThroughRouter(context.Background(), addr, nil, "my-atespace", "conv-1", "8080")
 	if err == nil || !strings.Contains(err.Error(), "404") {
 		t.Errorf("error = %v, want one mentioning the 404 status", err)
 	}
@@ -819,7 +825,7 @@ func TestDialThroughRouter_ReportsARejectedTunnel(t *testing.T) {
 
 func testEgressPolicy() *ateapipb.EgressPolicy {
 	return &ateapipb.EgressPolicy{Rules: []*ateapipb.EgressRule{{
-		Hostnames: &ateapipb.HostnameRule{Patterns: []string{"testserver.ns.svc"}},
+		Http: &ateapipb.HttpRule{Hostnames: []string{"testserver.ns.svc"}},
 	}}}
 }
 
@@ -830,7 +836,7 @@ func TestSubstrateHarness_GivesActorItsEgressPolicyBeforeResuming(t *testing.T) 
 	h.SetEgressPolicy(testEgressPolicy())
 
 	ctx := context.Background()
-	exec, err := h.Start(ctx, "conv-1", substrateAgentConfig)
+	exec, err := h.Start(ctx, "conv-1", substrateAgentConfig, harness.ResumePoint{})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -843,7 +849,7 @@ func TestSubstrateHarness_GivesActorItsEgressPolicyBeforeResuming(t *testing.T) 
 	if got.GetMetadata().GetName() != "default" || got.GetMetadata().GetAtespace() != "ax" {
 		t.Errorf("policy metadata = %v, want atespace ax and name default", got.GetMetadata())
 	}
-	if len(got.GetRules()) != 1 || got.GetRules()[0].GetHostnames().GetPatterns()[0] != "testserver.ns.svc" {
+	if len(got.GetRules()) != 1 || got.GetRules()[0].GetHttp().GetHostnames()[0] != "testserver.ns.svc" {
 		t.Errorf("policy rules = %v, want the configured rule", got.GetRules())
 	}
 	if want := []string{"egress-policy:conv-1", "resume:conv-1"}; !slices.Equal(ctrl.Sequence(), want) {
@@ -859,11 +865,11 @@ func TestSubstrateHarness_EgressPolicyAlreadyExistsIsTolerated(t *testing.T) {
 
 	ctx := context.Background()
 	for i := 1; i <= 2; i++ {
-		exec, err := h.Start(ctx, "conv-1", substrateAgentConfig)
+		exec, err := h.Start(ctx, "conv-1", substrateAgentConfig, harness.ResumePoint{})
 		if err != nil {
 			t.Fatalf("Start #%d: %v", i, err)
 		}
-		if err := exec.Checkpoint(ctx); err != nil {
+		if _, err := exec.Checkpoint(ctx); err != nil {
 			t.Fatalf("Checkpoint #%d: %v", i, err)
 		}
 		_ = exec.Close(ctx)
@@ -876,7 +882,7 @@ func TestSubstrateHarness_NoEgressPolicyConfiguredCreatesNone(t *testing.T) {
 	h := newTestSubstrateHarness(t, harnesstest.StartControlServer(t, ctrl), harnesstest.StartHarnessServer(t, &harnesstest.MockHarnessServer{}))
 
 	ctx := context.Background()
-	exec, err := h.Start(ctx, "conv-1", substrateAgentConfig)
+	exec, err := h.Start(ctx, "conv-1", substrateAgentConfig, harness.ResumePoint{})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -893,11 +899,418 @@ func TestSubstrateHarness_EgressPolicyFailureBlocksResume(t *testing.T) {
 	h := newTestSubstrateHarness(t, harnesstest.StartControlServer(t, ctrl), harnesstest.StartHarnessServer(t, &harnesstest.MockHarnessServer{}))
 	h.SetEgressPolicy(testEgressPolicy())
 
-	_, err := h.Start(context.Background(), "conv-1", substrateAgentConfig)
+	_, err := h.Start(context.Background(), "conv-1", substrateAgentConfig, harness.ResumePoint{})
 	if err == nil || !strings.Contains(err.Error(), "egress policy") {
 		t.Fatalf("Start error = %v, want one mentioning the egress policy", err)
 	}
 	if _, resume, _ := ctrl.Calls(); len(resume) != 0 {
 		t.Errorf("ResumeActor calls = %v, want none", resume)
+	}
+}
+
+// TestSubstrateHarness_GoneTemplateLosesExistingActor confirms an existing actor whose ActorTemplate is gone is reported lost, while a new actor's missing template stays retryable.
+func TestSubstrateHarness_GoneTemplateLosesExistingActor(t *testing.T) {
+	// Substrate wraps its errActorTemplateNotFound with the actor's template ref.
+	gone := status.Error(codes.FailedPrecondition, "actor template not found; ObjectRef: checkpointd-kagent-test/agent-b-754b09d85c87 ")
+
+	existing := &harnesstest.MockControlServer{ResumeIP: "127.0.0.1", ResumeErr: gone}
+	existing.SetRunning("conv-1", "snap-1")
+	h := newTestSubstrateHarness(t, harnesstest.StartControlServer(t, existing), harnesstest.StartHarnessServer(t, &harnesstest.MockHarnessServer{}))
+	if _, err := h.Start(context.Background(), "conv-1", substrateAgentConfig, harness.ResumePoint{}); !errors.Is(err, harness.ErrActorLost) {
+		t.Errorf("Start of an existing actor whose template is gone = %v, want it lost", err)
+	}
+
+	fresh := &harnesstest.MockControlServer{ResumeIP: "127.0.0.1", CreateErr: gone}
+	h = newTestSubstrateHarness(t, harnesstest.StartControlServer(t, fresh), harnesstest.StartHarnessServer(t, &harnesstest.MockHarnessServer{}))
+	if _, err := h.Start(context.Background(), "conv-2", substrateAgentConfig, harness.ResumePoint{}); err == nil || errors.Is(err, harness.ErrActorLost) {
+		t.Errorf("Start of a new actor whose template is gone = %v, want a retryable error, since discovery may name a newer template", err)
+	}
+
+	other := &harnesstest.MockControlServer{ResumeIP: "127.0.0.1", ResumeErr: status.Error(codes.FailedPrecondition, "actor must be SUSPENDED")}
+	other.SetRunning("conv-3", "snap-1")
+	h = newTestSubstrateHarness(t, harnesstest.StartControlServer(t, other), harnesstest.StartHarnessServer(t, &harnesstest.MockHarnessServer{}))
+	if _, err := h.Start(context.Background(), "conv-3", substrateAgentConfig, harness.ResumePoint{}); err == nil || errors.Is(err, harness.ErrActorLost) {
+		t.Errorf("Start refused for another precondition = %v, want a retryable error", err)
+	}
+}
+
+// fakeTemplateUse records every use and forget, and refuses the ActorTemplates in released.
+type fakeTemplateUse struct {
+	uses, forgets []string
+	released      map[string]bool
+}
+
+func (f *fakeTemplateUse) Use(_ context.Context, actorID string, template *ateapipb.ObjectRef) error {
+	f.uses = append(f.uses, actorID+"="+template.GetName())
+	if f.released[template.GetName()] {
+		return errors.New("released")
+	}
+	return nil
+}
+
+func (f *fakeTemplateUse) Forget(_ context.Context, actorID string) error {
+	f.forgets = append(f.forgets, actorID)
+	return nil
+}
+
+// TestSubstrateHarness_TemplateUseBeforeStart confirms a start records its ActorTemplate before it creates or resumes the actor, a refused new actor is never created, a refused existing one is lost, and a deletion forgets the record.
+func TestSubstrateHarness_TemplateUseBeforeStart(t *testing.T) {
+	fresh := &harnesstest.MockControlServer{ResumeIP: "127.0.0.1"}
+	h := newTestSubstrateHarness(t, harnesstest.StartControlServer(t, fresh), harnesstest.StartHarnessServer(t, &harnesstest.MockHarnessServer{}))
+	use := &fakeTemplateUse{released: map[string]bool{h.ateClient.Template().GetName(): true}}
+	h.SetTemplateUse(use)
+	if _, err := h.Start(context.Background(), "conv-1", substrateAgentConfig, harness.ResumePoint{}); err == nil || errors.Is(err, harness.ErrActorLost) {
+		t.Errorf("Start of a new actor on a released ActorTemplate = %v, want a retryable refusal", err)
+	}
+	if create, _, _ := fresh.Calls(); len(create) != 0 {
+		t.Errorf("CreateActor calls = %v, want none, since the use is checked before the actor exists", create)
+	}
+
+	existing := &harnesstest.MockControlServer{ResumeIP: "127.0.0.1"}
+	existing.SetRunning("conv-1", "snap-1")
+	h = newTestSubstrateHarness(t, harnesstest.StartControlServer(t, existing), harnesstest.StartHarnessServer(t, &harnesstest.MockHarnessServer{}))
+	h.SetTemplateUse(&fakeTemplateUse{released: map[string]bool{"": true, h.ateClient.Template().GetName(): true}})
+	if _, err := h.Start(context.Background(), "conv-1", substrateAgentConfig, harness.ResumePoint{}); !errors.Is(err, harness.ErrActorLost) {
+		t.Errorf("Start of an existing actor on a released ActorTemplate = %v, want it lost", err)
+	}
+	if _, resume, _ := existing.Calls(); len(resume) != 0 {
+		t.Errorf("ResumeActor calls = %v, want none for a refused actor", resume)
+	}
+	if _, del, _ := existing.CrashRecoveryCalls(); len(del) != 0 {
+		t.Errorf("DeleteActor calls = %v, want none, since a lost actor is never replaced silently", del)
+	}
+
+	allowed := &harnesstest.MockControlServer{ResumeIP: "127.0.0.1"}
+	h = newTestSubstrateHarness(t, harnesstest.StartControlServer(t, allowed), harnesstest.StartHarnessServer(t, &harnesstest.MockHarnessServer{}))
+	use = &fakeTemplateUse{}
+	h.SetTemplateUse(use)
+	if _, err := h.Start(context.Background(), "conv-1", substrateAgentConfig, harness.ResumePoint{}); err != nil {
+		t.Fatalf("Start with the ActorTemplate in use = %v, want it started", err)
+	}
+	if len(use.uses) != 1 {
+		t.Errorf("uses = %v, want the one start recorded", use.uses)
+	}
+	// An actor that holds no worker is deleted at once, as a suspended session's actor is.
+	if err := h.DeleteActor(context.Background(), "conv-2"); err != nil {
+		t.Fatal(err)
+	}
+	if len(use.forgets) != 1 || use.forgets[0] != "conv-2" {
+		t.Errorf("forgets = %v, want the deleted actor forgotten", use.forgets)
+	}
+}
+
+// TestSubstrateHarness_FinishingADeletionNamesTheActor confirms finishing a DELETING actor's deletion names the UID it read, so Substrate refuses to delete an actor created since.
+func TestSubstrateHarness_FinishingADeletionNamesTheActor(t *testing.T) {
+	ctrl := &harnesstest.MockControlServer{ResumeIP: "127.0.0.1"}
+	ctrl.SetDeleting("conv-1", "snap-1")
+	ctrl.SetActorUID("conv-1", "uid-1")
+	h := newTestSubstrateHarness(t, harnesstest.StartControlServer(t, ctrl), harnesstest.StartHarnessServer(t, &harnesstest.MockHarnessServer{}))
+	if _, err := h.Start(context.Background(), "conv-1", substrateAgentConfig, harness.ResumePoint{}); err == nil {
+		t.Fatal("Start of a DELETING actor = nil, want a retry once its deletion finished")
+	}
+	if got := ctrl.DeleteUIDs(); len(got) != 1 || got[0] != "uid-1" {
+		t.Errorf("DeleteActor UIDs = %v, want the UID the read found", got)
+	}
+}
+
+// TestSubstrateHarness_ResumeMustMatchTheCommittedCheckpoint confirms a start goes ahead only from the committed checkpoint, or a newer one of a pending turn, reverts any other without running it, and reports a re-created actor lost.
+func TestSubstrateHarness_ResumeMustMatchTheCommittedCheckpoint(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		resumed  string
+		resume   harness.ResumePoint
+		fresh    bool
+		wantRun  bool
+		wantLost bool
+	}{
+		{name: "nothing committed yet", resumed: "snap-1", resume: harness.ResumePoint{}, wantRun: true},
+		{name: "the committed checkpoint", resumed: "snap-2", resume: harness.ResumePoint{Committed: "snap-2", Earlier: []string{"snap-1"}}, wantRun: true},
+		{name: "an earlier checkpoint", resumed: "snap-1", resume: harness.ResumePoint{Committed: "snap-2", Earlier: []string{"snap-1"}}},
+		{name: "an earlier checkpoint while a turn is pending", resumed: "snap-1", resume: harness.ResumePoint{Committed: "snap-2", Earlier: []string{"snap-1"}, Pending: true}},
+		{name: "the pending turn's own checkpoint", resumed: "snap-3", resume: harness.ResumePoint{Committed: "snap-2", Earlier: []string{"snap-1"}, Pending: true}, wantRun: true},
+		{name: "an unknown checkpoint with no turn pending", resumed: "snap-3", resume: harness.ResumePoint{Committed: "snap-2", Earlier: []string{"snap-1"}}},
+		{name: "a re-created actor", fresh: true, resume: harness.ResumePoint{Committed: "snap-2"}, wantLost: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := &harnesstest.MockControlServer{ResumeIP: "127.0.0.1"}
+			if !tc.fresh {
+				ctrl.SetRunning("conv-1", tc.resumed)
+			}
+			h := newTestSubstrateHarness(t, harnesstest.StartControlServer(t, ctrl), harnesstest.StartHarnessServer(t, &harnesstest.MockHarnessServer{}))
+			exec, err := h.Start(context.Background(), "conv-1", substrateAgentConfig, tc.resume)
+			if exec != nil {
+				t.Cleanup(func() { _ = exec.Close(context.Background()) })
+			}
+			_, _, revert := ctrl.CrashRecoveryCalls()
+			switch {
+			case tc.wantRun:
+				if err != nil || len(revert) != 0 {
+					t.Errorf("Start = %v with reverts %v, want it started as it is", err, revert)
+				}
+			case tc.wantLost:
+				if !errors.Is(err, harness.ErrActorLost) {
+					t.Errorf("Start = %v, want the actor lost", err)
+				}
+			default:
+				if err == nil || errors.Is(err, harness.ErrActorLost) || !slices.Equal(revert, []string{"conv-1"}) {
+					t.Errorf("Start = %v with reverts %v, want the actor reverted and the start retried", err, revert)
+				}
+				if _, _, suspend := ctrl.Calls(); len(suspend) != 0 {
+					t.Errorf("SuspendActor calls = %v, want none, since suspending the stale actor would prune the committed checkpoint", suspend)
+				}
+			}
+		})
+	}
+}
+
+// TestSubstrateHarness_CheckpointReturnsTheSnapshot confirms Checkpoint returns the snapshot SuspendActor recorded as the checkpoint's ID.
+func TestSubstrateHarness_CheckpointReturnsTheSnapshot(t *testing.T) {
+	ctrl := &harnesstest.MockControlServer{ResumeIP: "127.0.0.1"}
+	h := newTestSubstrateHarness(t, harnesstest.StartControlServer(t, ctrl), harnesstest.StartHarnessServer(t, &harnesstest.MockHarnessServer{}))
+	ctx := context.Background()
+	exec, err := h.Start(ctx, "conv-1", substrateAgentConfig, harness.ResumePoint{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = exec.Close(ctx) })
+	runTurn(t, ctx, exec)
+	checkpoint, err := exec.Checkpoint(ctx)
+	if err != nil || checkpoint.ID == "" || checkpoint.ID != ctrl.SnapshotID("conv-1") {
+		t.Errorf("Checkpoint = %+v, %v, want the snapshot it recorded, %q", checkpoint, err, ctrl.SnapshotID("conv-1"))
+	}
+}
+
+// TestSubstrateHarness_CheckpointIsDurable confirms every suspend waits for its snapshot's durable copy, so a lost node never loses a committed checkpoint.
+func TestSubstrateHarness_CheckpointIsDurable(t *testing.T) {
+	ctrl := &harnesstest.MockControlServer{ResumeIP: "127.0.0.1"}
+	h := newTestSubstrateHarness(t, harnesstest.StartControlServer(t, ctrl), harnesstest.StartHarnessServer(t, &harnesstest.MockHarnessServer{}))
+	ctx := context.Background()
+	exec, err := h.Start(ctx, "conv-1", substrateAgentConfig, harness.ResumePoint{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = exec.Close(ctx) })
+	runTurn(t, ctx, exec)
+	if _, err := exec.Checkpoint(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := ctrl.SuspendModes(); !slices.Equal(got, []ateapipb.DurabilityMode{ateapipb.DurabilityMode_DURABILITY_MODE_SYNCHRONOUS}) {
+		t.Errorf("SuspendActor modes = %v, want one synchronous suspend", got)
+	}
+}
+
+// TestSubstrateHarness_MemorylessSnapshot confirms a suspend that records no memory fails the checkpoint, and a resume from it reports the actor lost, since Substrate pruned the memory snapshot it replaced.
+func TestSubstrateHarness_MemorylessSnapshot(t *testing.T) {
+	ctrl := &harnesstest.MockControlServer{ResumeIP: "127.0.0.1", SuspendFidelity: ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_VOLUMES}
+	ctrl.SetRunning("conv-1", "snap-1")
+	h := newTestSubstrateHarness(t, harnesstest.StartControlServer(t, ctrl), harnesstest.StartHarnessServer(t, &harnesstest.MockHarnessServer{}))
+	ctx := context.Background()
+	exec, err := h.Start(ctx, "conv-1", substrateAgentConfig, harness.ResumePoint{Committed: "snap-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = exec.Close(ctx) })
+	runTurn(t, ctx, exec)
+	if _, err := exec.Checkpoint(ctx); err == nil {
+		t.Fatal("Checkpoint of a memoryless snapshot = nil, want the turn left uncommitted")
+	}
+	if _, err := h.Start(ctx, "conv-1", substrateAgentConfig, harness.ResumePoint{Committed: "snap-1", Pending: true}); !errors.Is(err, harness.ErrActorLost) {
+		t.Errorf("Start from the memoryless snapshot = %v, want the actor lost", err)
+	}
+}
+
+// TestSubstrateHarness_EgressPolicyChangedWhileApplied confirms a policy that changes while an older one is written ends with the newer one stored.
+func TestSubstrateHarness_EgressPolicyChangedWhileApplied(t *testing.T) {
+	ctrl := &harnesstest.MockControlServer{ResumeIP: "127.0.0.1"}
+	h := newTestSubstrateHarness(t, harnesstest.StartControlServer(t, ctrl), harnesstest.StartHarnessServer(t, &harnesstest.MockHarnessServer{}))
+	older := &ateapipb.EgressPolicy{Rules: []*ateapipb.EgressRule{{Http: &ateapipb.HttpRule{Hostnames: []string{"revoked.example.com"}}}}}
+	newer := &ateapipb.EgressPolicy{Rules: []*ateapipb.EgressRule{{Http: &ateapipb.HttpRule{Hostnames: []string{"kept.example.com"}}}}}
+	reads := 0
+	// The first read sees the older policy, and a discovery pass replaces it right after.
+	h.SetEgressPolicySource(func() *ateapipb.EgressPolicy {
+		reads++
+		if reads == 1 {
+			return older
+		}
+		return newer
+	})
+	if err := h.ApplyEgressPolicy(context.Background(), "conv-1"); err != nil {
+		t.Fatal(err)
+	}
+	if got := ctrl.EgressPolicyOf("conv-1"); !protolib.Equal(&ateapipb.EgressPolicy{Rules: got.GetRules()}, newer) {
+		t.Errorf("stored rules = %v, want the newer policy's", got.GetRules())
+	}
+}
+
+// testCert returns a certificate for name signed by ca, or a self-signed CA when ca is nil, with its key.
+func testCert(t *testing.T, name string, ca *x509.Certificate, caKey *ecdsa.PrivateKey) (*x509.Certificate, *ecdsa.PrivateKey, []byte) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: name}, DNSNames: []string{name},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+	}
+	parent, signer := tmpl, key
+	if ca == nil {
+		tmpl.IsCA, tmpl.BasicConstraintsValid = true, true
+	} else {
+		parent, signer = ca, caKey
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, parent, &key.PublicKey, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle := append(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})...)
+	return cert, key, bundle
+}
+
+// TestDialThroughRouter_PresentsItsPodCertificate confirms the tunnel runs over TLS to atenet-router's name, presenting the credential bundle as its client certificate.
+func TestDialThroughRouter_PresentsItsPodCertificate(t *testing.T) {
+	ca, caKey, caBundle := testCert(t, "test-ca", nil, nil)
+	_, _, serverBundle := testCert(t, routerServerName, ca, caKey)
+	_, _, clientBundle := testCert(t, "checkpointd", ca, caKey)
+	dir := t.TempDir()
+	certFile, caFile := filepath.Join(dir, "credential-bundle.pem"), filepath.Join(dir, "router-ca.pem")
+	if err := os.WriteFile(certFile, clientBundle, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(caFile, caBundle, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	serverCert, err := tls.X509KeyPair(serverBundle, serverBundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(ca)
+	lis, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{serverCert}, ClientCAs: pool, ClientAuth: tls.RequireAndVerifyClientCert})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, got := serveFakeRouter(t, lis, "200 OK")
+
+	tlsConfig, err := routerTLSConfig(certFile, caFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := dialThroughRouter(context.Background(), addr, tlsConfig, "my-atespace", "conv-1", "8080")
+	if err != nil {
+		t.Fatalf("dialThroughRouter over TLS: %v", err)
+	}
+	defer conn.Close()
+	if req := <-got; req.Header.Get("ate-target-actor") != "my-atespace/conv-1" {
+		t.Errorf("ate-target-actor = %q, want my-atespace/conv-1", req.Header.Get("ate-target-actor"))
+	}
+
+	// A router that doesn't trust the client refuses the handshake.
+	_, _, strangerBundle := testCert(t, "stranger", nil, nil)
+	if err := os.WriteFile(certFile, strangerBundle, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lis2, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{serverCert}, ClientCAs: pool, ClientAuth: tls.RequireAndVerifyClientCert})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr2, _ := serveFakeRouter(t, lis2, "200 OK")
+	tlsConfig, err = routerTLSConfig(certFile, caFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if conn, err := dialThroughRouter(context.Background(), addr2, tlsConfig, "my-atespace", "conv-1", "8080"); err == nil {
+		conn.Close()
+		t.Error("dialThroughRouter with an untrusted certificate succeeded")
+	}
+}
+
+// TestSubstrateHarness_IncarnationCheck confirms a start goes ahead only in the process its committed checkpoint captured, and reverts the actor without running or suspending it otherwise.
+func TestSubstrateHarness_IncarnationCheck(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// held is the token the resumed process holds, "own" for one issued to the actor, or "foreign" for another actor's.
+		held      string
+		committed bool
+		wantRun   bool
+	}{
+		{name: "the committed process", held: "own", committed: true, wantRun: true},
+		{name: "a fresh boot after a commit", held: "", committed: true},
+		{name: "another process after a commit", held: "foreign", committed: true},
+		{name: "a new actor", held: "", wantRun: true},
+		{name: "the actor's own uncommitted process", held: "own", wantRun: true},
+		{name: "another actor's process", held: "foreign"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := &harnesstest.MockControlServer{ResumeIP: "127.0.0.1"}
+			ctrl.SetRunning("conv-1", "snap-1")
+			srv := &harnesstest.MockHarnessServer{}
+			h := newTestSubstrateHarness(t, harnesstest.StartControlServer(t, ctrl), harnesstest.StartHarnessServer(t, srv))
+			ctx := context.Background()
+			own, err := h.incarnations.Issue(ctx, "conv-1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			foreign, err := h.incarnations.Issue(ctx, "conv-2")
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch tc.held {
+			case "own":
+				srv.HoldIncarnation(own)
+			case "foreign":
+				srv.HoldIncarnation(foreign)
+			}
+			resume := harness.ResumePoint{Committed: "snap-1"}
+			if tc.committed {
+				resume.Incarnation = own
+			}
+
+			exec, err := h.Start(ctx, "conv-1", substrateAgentConfig, resume)
+			_, _, revert := ctrl.CrashRecoveryCalls()
+			if !tc.wantRun {
+				if err == nil || errors.Is(err, harness.ErrActorLost) || !slices.Equal(revert, []string{"conv-1"}) {
+					t.Fatalf("Start = %v with reverts %v, want the actor reverted and the start retried", err, revert)
+				}
+				if _, _, suspend := ctrl.Calls(); len(suspend) != 0 {
+					t.Errorf("SuspendActor calls = %v, want none, since suspending the process would make its memory the newest snapshot", suspend)
+				}
+				return
+			}
+			if err != nil || len(revert) != 0 {
+				t.Fatalf("Start = %v with reverts %v, want it started as it is", err, revert)
+			}
+			t.Cleanup(func() { _ = exec.Close(ctx) })
+			runTurn(t, ctx, exec)
+			checkpoint, err := exec.Checkpoint(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if checkpoint.Incarnation == "" || checkpoint.Incarnation != srv.Incarnation() {
+				t.Errorf("checkpoint incarnation = %q, want the process's own token %q", checkpoint.Incarnation, srv.Incarnation())
+			}
+			if owner, err := h.incarnations.Owner(ctx, checkpoint.Incarnation); err != nil || owner != "conv-1" {
+				t.Errorf("the token's owner = %q, %v, want the actor", owner, err)
+			}
+		})
+	}
+}
+
+// TestSubstrateHarness_StartNeedsIncarnations confirms a harness without an incarnation registry refuses to start, since it couldn't check the process.
+func TestSubstrateHarness_StartNeedsIncarnations(t *testing.T) {
+	ctrl := &harnesstest.MockControlServer{ResumeIP: "127.0.0.1"}
+	h := newTestSubstrateHarness(t, harnesstest.StartControlServer(t, ctrl), harnesstest.StartHarnessServer(t, &harnesstest.MockHarnessServer{}))
+	h.incarnations = nil
+	if _, err := h.Start(context.Background(), "conv-1", substrateAgentConfig, harness.ResumePoint{}); err == nil {
+		t.Error("Start without an incarnation registry = nil, want an error")
 	}
 }

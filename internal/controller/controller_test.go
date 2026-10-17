@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -30,7 +31,7 @@ import (
 
 type fakeHarness struct{}
 
-func (f *fakeHarness) Start(ctx context.Context, conversationID string, config []byte) (harness.Execution, error) {
+func (f *fakeHarness) Start(ctx context.Context, conversationID string, config []byte, resume harness.ResumePoint) (harness.Execution, error) {
 	return &fakeExecution{id: "fake-exec-id"}, nil
 }
 
@@ -71,8 +72,8 @@ func (f *fakeExecution) Run(ctx context.Context, handler harness.Handler) error 
 	return handler.OnComplete(ctx, f.id)
 }
 
-func (f *fakeExecution) Checkpoint(ctx context.Context) error {
-	return nil
+func (f *fakeExecution) Checkpoint(ctx context.Context) (harness.Checkpoint, error) {
+	return harness.Checkpoint{}, nil
 }
 
 func (f *fakeExecution) Close(ctx context.Context) error {
@@ -261,7 +262,7 @@ type testHarness struct {
 	startFunc  func(ctx context.Context, conversationID string) (harness.Execution, error)
 }
 
-func (c *testHarness) Start(ctx context.Context, conversationID string, config []byte) (harness.Execution, error) {
+func (c *testHarness) Start(ctx context.Context, conversationID string, config []byte, resume harness.ResumePoint) (harness.Execution, error) {
 	c.startCalls++
 	return c.startFunc(ctx, conversationID)
 }
@@ -298,12 +299,12 @@ func (c *testExecution) Run(ctx context.Context, handler harness.Handler) error 
 	return handler.OnComplete(ctx, c.id)
 }
 
-func (c *testExecution) Checkpoint(ctx context.Context) error {
+func (c *testExecution) Checkpoint(ctx context.Context) (harness.Checkpoint, error) {
 	c.checkpointCalls++
 	if c.checkpointFunc != nil {
-		return c.checkpointFunc(ctx)
+		return harness.Checkpoint{}, c.checkpointFunc(ctx)
 	}
-	return nil
+	return harness.Checkpoint{}, nil
 }
 
 func (c *testExecution) Close(ctx context.Context) error {
@@ -710,7 +711,7 @@ func TestExec_NewConversationLogsCanonicalDefault(t *testing.T) {
 	}, ExecHandler(func(*proto.CreateInteractionResponse) error { return nil })); err != nil {
 		t.Fatalf("exec: %v", err)
 	}
-	_, stored, err := newLogger(log, cid, "", "").ResumptionState(ctx)
+	_, stored, _, err := newLogger(log, cid, "", "").ResumptionState(ctx)
 	if err != nil {
 		t.Fatalf("ResumptionState: %v", err)
 	}
@@ -873,7 +874,7 @@ func TestExec_CheckpointFailureLeavesLogUncommitted(t *testing.T) {
 	// The conversation must still look PENDING/resumable, not completed --
 	// so a future Start/Run retries this turn instead of silently treating
 	// it as done.
-	state, _, err := newLogger(log, cid, "", "").ResumptionState(ctx)
+	state, _, _, err := newLogger(log, cid, "", "").ResumptionState(ctx)
 	if err != nil {
 		t.Fatalf("ResumptionState: %v", err)
 	}
@@ -1217,5 +1218,83 @@ func TestExec_PendingWithNoLoggedInputErrors(t *testing.T) {
 	}
 	if startCalls != 0 {
 		t.Errorf("harness Start called %d times, want 0 (must fail before ever starting the harness)", startCalls)
+	}
+}
+
+// checkpointHarness numbers each turn's checkpoint, and records the resume point of every start.
+type checkpointHarness struct {
+	turns   int
+	resumes []harness.ResumePoint
+}
+
+func (h *checkpointHarness) Start(ctx context.Context, conversationID string, config []byte, resume harness.ResumePoint) (harness.Execution, error) {
+	h.resumes = append(h.resumes, resume)
+	return &checkpointExecution{fakeExecution: &fakeExecution{id: "checkpoint-exec"}, harness: h}, nil
+}
+
+// checkpointExecution is a fakeExecution whose checkpoint has the next number of its harness.
+type checkpointExecution struct {
+	*fakeExecution
+	harness *checkpointHarness
+}
+
+func (e *checkpointExecution) Checkpoint(ctx context.Context) (harness.Checkpoint, error) {
+	e.harness.turns++
+	// The second turn's process booted fresh, so it holds another token.
+	incarnation := "token-a"
+	if e.harness.turns > 1 {
+		incarnation = "token-b"
+	}
+	return harness.Checkpoint{ID: fmt.Sprintf("cp-%d", e.harness.turns), Incarnation: incarnation}, nil
+}
+
+// TestController_RecordsCheckpointsAndResumePoints confirms each committed turn records its checkpoint ID and token, and each start gets the last committed one with its token, the earlier ones, and whether a turn is pending.
+func TestController_RecordsCheckpointsAndResumePoints(t *testing.T) {
+	ctx := context.Background()
+	const cid = "conv-1"
+	log := &eventlogtest.MemoryEventLog{}
+	h := &checkpointHarness{}
+	reg := NewRegistry()
+	if err := reg.RegisterHarness("agent", h); err != nil {
+		t.Fatal(err)
+	}
+	c, err := New(ctx, Config{Registry: reg, EventLogBuilder: func() (eventlog.EventLog, error) { return log, nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	turn := func(text string) {
+		t.Helper()
+		if err := c.Exec(ctx, &proto.CreateInteractionEvent{ConversationId: cid, AgentId: "agent", Inputs: []*proto.Step{harnesstest.UserStep(text)}}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	turn("one")
+	turn("two")
+	// A crash leaves a third turn's input logged without its commit.
+	if _, err := newLogger(log, cid, "agent", "").LogInputs(ctx, []*proto.Step{harnesstest.UserStep("three")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Exec(ctx, &proto.CreateInteractionEvent{ConversationId: cid, AgentId: "agent"}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	want := []harness.ResumePoint{
+		{},
+		{Committed: "cp-1", Incarnation: "token-a"},
+		{Committed: "cp-2", Incarnation: "token-b", Earlier: []string{"cp-1"}, Pending: true},
+	}
+	if len(h.resumes) != len(want) {
+		t.Fatalf("starts = %+v, want %+v", h.resumes, want)
+	}
+	for i := range want {
+		got := h.resumes[i]
+		if got.Committed != want[i].Committed || got.Incarnation != want[i].Incarnation || got.Pending != want[i].Pending || !slices.Equal(got.Earlier, want[i].Earlier) {
+			t.Errorf("start %d resumed %+v, want %+v", i, got, want[i])
+		}
+	}
+	_, _, checkpoints, err := newLogger(log, cid, "", "").ResumptionState(ctx)
+	if want := []harness.Checkpoint{{ID: "cp-1", Incarnation: "token-a"}, {ID: "cp-2", Incarnation: "token-b"}, {ID: "cp-3", Incarnation: "token-b"}}; err != nil || !slices.Equal(checkpoints, want) {
+		t.Errorf("committed checkpoints = %v, %v, want every turn's", checkpoints, err)
 	}
 }

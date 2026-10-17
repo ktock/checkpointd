@@ -77,7 +77,7 @@ func (d *Controller) Exec(ctx context.Context, req *proto.CreateInteractionEvent
 	// TODO(anj): We need to consolidate agents and harness registration.
 	// Adding harness registration support temporarily.
 	l := newLogger(d.eventLog, conversationID, req.AgentId, req.SessionId)
-	state, storedHarnessID, err := l.ResumptionState(ctx)
+	state, storedHarnessID, checkpoints, err := l.ResumptionState(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to check resumption state: %w", err)
 	}
@@ -118,7 +118,7 @@ func (d *Controller) Exec(ctx context.Context, req *proto.CreateInteractionEvent
 		if len(pending) == 0 {
 			return fmt.Errorf("conversation %q is PENDING but no logged input was found to resume it with", conversationID)
 		}
-		exec, err := h.Start(ctx, conversationID, req.AgentConfig)
+		exec, err := h.Start(ctx, conversationID, req.AgentConfig, resumePoint(state, checkpoints))
 		if err != nil {
 			return fmt.Errorf("failed to start harness session: %w", err)
 		}
@@ -134,7 +134,7 @@ func (d *Controller) Exec(ctx context.Context, req *proto.CreateInteractionEvent
 		return fmt.Errorf("conversation %q has no pending turn: Exec requires Inputs to start a new turn", conversationID)
 	}
 
-	exec, err := h.Start(ctx, conversationID, req.AgentConfig)
+	exec, err := h.Start(ctx, conversationID, req.AgentConfig, resumePoint(state, checkpoints))
 	if err != nil {
 		return fmt.Errorf("failed to start harness session: %w", err)
 	}
@@ -169,11 +169,12 @@ func (d *Controller) runTurn(ctx context.Context, exec harness.Execution, l *log
 		return fmt.Errorf("harness execution failed: %w", err)
 	}
 
-	if err := exec.Checkpoint(ctx); err != nil {
+	checkpoint, err := exec.Checkpoint(ctx)
+	if err != nil {
 		return fmt.Errorf("checkpoint failed: %w", err)
 	}
 
-	return hh.commit(ctx)
+	return hh.commit(ctx, checkpoint)
 }
 
 type harnessHandler struct {
@@ -201,9 +202,9 @@ func (a *harnessHandler) OnComplete(ctx context.Context, execID string) error {
 }
 
 // commit durably appends the turn buffered by OnMessage/OnComplete to the
-// event log, and must only be called after the harness has successfully
-// checkpointed the turn.
-func (a *harnessHandler) commit(ctx context.Context) error {
+// event log, with checkpointID on its COMPLETED event, and must only be
+// called after the harness has successfully checkpointed the turn.
+func (a *harnessHandler) commit(ctx context.Context, checkpoint harness.Checkpoint) error {
 	already, err := a.logger.pendingOutputs(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to load already-logged outputs: %w", err)
@@ -227,7 +228,7 @@ func (a *harnessHandler) commit(ctx context.Context) error {
 	if !a.completed {
 		return fmt.Errorf("harness Run returned without ever calling OnComplete for this turn")
 	}
-	if _, err := a.logger.LogOutputs(ctx, nil, proto.State_STATE_COMPLETED); err != nil {
+	if _, err := a.logger.LogCompletion(ctx, checkpoint); err != nil {
 		return fmt.Errorf("failed to log completion: %w", err)
 	}
 	return nil
@@ -270,15 +271,16 @@ func newLogger(
 	}
 }
 
-// ResumptionState returns the conversation's current state and the harness it used.
-func (l *logger) ResumptionState(ctx context.Context) (proto.State, string, error) {
+// ResumptionState returns the conversation's current state, the harness it used, and the checkpoints its committed turns recorded, oldest first.
+func (l *logger) ResumptionState(ctx context.Context) (proto.State, string, []harness.Checkpoint, error) {
 	events, err := l.el.Events(ctx, l.conversationID)
 	if err != nil {
-		return proto.State_STATE_UNSPECIFIED, "", err
+		return proto.State_STATE_UNSPECIFIED, "", nil, err
 	}
 
 	var state proto.State
 	var harnessID string
+	var checkpoints []harness.Checkpoint
 	for _, ev := range events {
 		if harnessID == "" && ev.AgentId != "" {
 			harnessID = ev.AgentId
@@ -286,8 +288,25 @@ func (l *logger) ResumptionState(ctx context.Context) (proto.State, string, erro
 		if ev.State != proto.State_STATE_UNSPECIFIED {
 			state = ev.State
 		}
+		if ev.State == proto.State_STATE_COMPLETED && ev.CheckpointId != "" {
+			checkpoints = append(checkpoints, harness.Checkpoint{ID: ev.CheckpointId, Incarnation: ev.Incarnation})
+		}
 	}
-	return state, harnessID, nil
+	return state, harnessID, checkpoints, nil
+}
+
+// resumePoint returns the committed state a start resumes from, given the conversation's state and committed checkpoints.
+func resumePoint(state proto.State, checkpoints []harness.Checkpoint) harness.ResumePoint {
+	resume := harness.ResumePoint{Pending: state == proto.State_STATE_PENDING}
+	n := len(checkpoints)
+	if n == 0 {
+		return resume
+	}
+	resume.Committed, resume.Incarnation = checkpoints[n-1].ID, checkpoints[n-1].Incarnation
+	for _, earlier := range checkpoints[:n-1] {
+		resume.Earlier = append(resume.Earlier, earlier.ID)
+	}
+	return resume
 }
 
 // pendingInputs returns the steps LogInputs recorded for the most recent
@@ -352,6 +371,19 @@ func (l *logger) LogInputs(ctx context.Context, steps []*proto.Step, agentConfig
 		Steps:          steps,
 		State:          proto.State_STATE_PENDING,
 		SessionId:      l.sessionID,
+	}
+	return l.el.Append(ctx, ev)
+}
+
+// LogCompletion commits the current turn, recording checkpoint as the checkpoint a later start must resume from.
+func (l *logger) LogCompletion(ctx context.Context, checkpoint harness.Checkpoint) (int64, error) {
+	ev := &proto.StepEvent{
+		ConversationId: l.conversationID,
+		InteractionId:  l.interactionID,
+		State:          proto.State_STATE_COMPLETED,
+		SessionId:      l.sessionID,
+		CheckpointId:   checkpoint.ID,
+		Incarnation:    checkpoint.Incarnation,
 	}
 	return l.el.Append(ctx, ev)
 }

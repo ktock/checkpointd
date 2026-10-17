@@ -21,54 +21,54 @@ subtest_long_poll() {
   local LONG_WAIT_ID_2="demo-long-wait-2"
 
   log "sending the first long-poll request via the a2a CLI, from the host, outside the cluster"
-  local send_out_1 task_id_1 tenant_1
+  local send_out_1 task_id_1 context_id_1
   # --immediate: long-poll's own workflow stays Working until notified below,
   # arbitrarily later -- without it, this call would now block for the whole
   # workflow (a2a-go's own reference default), well past its own timeout.
   send_out_1="$(a2a_cli send --immediate "$LONG_POLL_URL" -o json "$LONG_WAIT_ID_1")" || fail "a2a send (1) failed"
   task_id_1="$(echo "$send_out_1" | jq -r '.id')"
   [[ -n "$task_id_1" && "$task_id_1" != "null" ]] || fail "a2a send (1) did not return a task id (output: $send_out_1)"
-  tenant_1="$(taskTenant "$send_out_1")"
-  [[ -n "$tenant_1" ]] || fail "a2a send (1) did not return a session id in metadata (output: $send_out_1)"
+  context_id_1="$(taskContext "$send_out_1")"
+  [[ -n "$context_id_1" ]] || fail "a2a send (1) did not return a context id (output: $send_out_1)"
   log "  task $task_id_1 submitted"
 
   log "sending the second, concurrent long-poll request"
-  local send_out_2 task_id_2 tenant_2
+  local send_out_2 task_id_2 context_id_2
   send_out_2="$(a2a_cli send --immediate "$LONG_POLL_URL" -o json "$LONG_WAIT_ID_2")" || fail "a2a send (2) failed"
   task_id_2="$(echo "$send_out_2" | jq -r '.id')"
   [[ -n "$task_id_2" && "$task_id_2" != "null" ]] || fail "a2a send (2) did not return a task id (output: $send_out_2)"
-  tenant_2="$(taskTenant "$send_out_2")"
-  [[ -n "$tenant_2" ]] || fail "a2a send (2) did not return a session id in metadata (output: $send_out_2)"
+  context_id_2="$(taskContext "$send_out_2")"
+  [[ -n "$context_id_2" ]] || fail "a2a send (2) did not return a context id (output: $send_out_2)"
   log "  task $task_id_2 submitted"
 
   log "polling for both tasks to still be in progress (non-terminal)"
-  pollTaskNotTerminal "$LONG_POLL_URL" "$task_id_1" "$tenant_1" \
+  pollTaskNotTerminal "$LONG_POLL_URL" "$task_id_1" "$context_id_1" \
     || { dump_checkpointd_server_logs; fail "task $task_id_1 never reached a non-terminal state (last response: $LAST_GET_OUT)"; }
-  pollTaskNotTerminal "$LONG_POLL_URL" "$task_id_2" "$tenant_2" \
+  pollTaskNotTerminal "$LONG_POLL_URL" "$task_id_2" "$context_id_2" \
     || { dump_checkpointd_server_logs; fail "task $task_id_2 never reached a non-terminal state (last response: $LAST_GET_OUT)"; }
   log "  both tasks are in progress -- injecting crashes before ever notifying either one"
 
   log "confirming both tasks hold genuinely distinct, isolated long-wait actors"
   local wait_actor_count=0 wait_actor_names="" actors_json i
   local expect_name_1 expect_name_2
-  expect_name_1="$(actorName "$tenant_1" long-wait)"
-  expect_name_2="$(actorName "$tenant_2" long-wait)"
+  expect_name_1="$(actorName "$context_id_1" long-wait)"
+  expect_name_2="$(actorName "$context_id_2" long-wait)"
   for i in $(seq 1 60); do
     actors_json="$(run_kubectl_ate get actors -a "$ATESPACE" -o json 2>/dev/null)"
-    wait_actor_count="$(echo "$actors_json" | jq -r '[.actors[] | select(.actorTemplate.name=="long-wait-template")] | length')"
-    wait_actor_names="$(echo "$actors_json" | jq -r '[.actors[] | select(.actorTemplate.name=="long-wait-template")] | .[].metadata.name' | tr '\n' ' ')"
+    wait_actor_count="$(echo "$actors_json" | jq -r '[(.actors // [])[] | select(.actorTemplate.name=="long-wait-template")] | length')"
+    wait_actor_names="$(echo "$actors_json" | jq -r '[(.actors // [])[] | select(.actorTemplate.name=="long-wait-template")] | .[].metadata.name' | tr '\n' ' ')"
     [[ "$wait_actor_count" == "2" ]] && break
     sleep 3
   done
   [[ "$wait_actor_count" == "2" ]] \
-    || { dump_checkpointd_server_logs; dump_harness_worker_logs; dump_egress_denials; run_kubectl_ate get actors -a "$ATESPACE" >&2 || true; fail "expected 2 distinct long-wait actors (one per concurrent task), found $wait_actor_count (names seen: [$wait_actor_names]; expected $expect_name_1 for tenant_1=$tenant_1 and $expect_name_2 for tenant_2=$tenant_2) -- the two tasks may be sharing one actor"; }
+    || { dump_checkpointd_server_logs; dump_harness_worker_logs; dump_egress_denials; run_kubectl_ate get actors -a "$ATESPACE" >&2 || true; fail "expected 2 distinct long-wait actors (one per concurrent task), found $wait_actor_count (names seen: [$wait_actor_names]; expected $expect_name_1 for context_id_1=$context_id_1 and $expect_name_2 for context_id_2=$context_id_2) -- the two tasks may be sharing one actor"; }
   log "  confirmed: 2 distinct long-wait actors, one per task"
 
   log "durability test 1/2: killing task $task_id_1's own long-wait actor mid-poll"
   # Each task gets its own randomly generated instance id, exposed via GetTask's Metadata, used to reconstruct the actor name.
   local wait_actor
-  wait_actor="checkpointd-${tenant_1}-long-wait"
-  if run_kubectl_ate get actors -a "$ATESPACE" -o json 2>/dev/null | jq -e --arg name "$wait_actor" '.actors[] | select(.metadata.name == $name)' >/dev/null 2>&1; then
+  wait_actor="checkpointd-${context_id_1}-long-wait"
+  if run_kubectl_ate get actors -a "$ATESPACE" -o json 2>/dev/null | jq -e --arg name "$wait_actor" '(.actors // [])[] | select(.metadata.name == $name)' >/dev/null 2>&1; then
     run_kubectl_ate delete actor "$wait_actor" -a "$ATESPACE" --any-state || true
     log "  deleted actor $wait_actor"
   else
@@ -84,20 +84,20 @@ subtest_long_poll() {
     sleep 3
   done
   [[ "$recovered" == "1" ]] || { dump_checkpointd_server_logs; fail "task $task_id_1 did not recover after the actor crash within the expected time"; }
-  pollTaskNotTerminal "$LONG_POLL_URL" "$task_id_1" "$tenant_1" \
+  pollTaskNotTerminal "$LONG_POLL_URL" "$task_id_1" "$context_id_1" \
     || { dump_checkpointd_server_logs; fail "task $task_id_1 did not return to a non-terminal state after its actor crash (last response: $LAST_GET_OUT)"; }
   log "  task $task_id_1 recovered"
 
   log "  confirming task $task_id_2 was undisturbed by task $task_id_1's actor crash"
-  pollTaskNotTerminal "$LONG_POLL_URL" "$task_id_2" "$tenant_2" \
+  pollTaskNotTerminal "$LONG_POLL_URL" "$task_id_2" "$context_id_2" \
     || fail "task $task_id_2 unexpectedly left its non-terminal state after task $task_id_1's actor crash"
 
   log "durability test 2/2: deleting the whole checkpointd-server-0 pod (affects both concurrent tasks at once, recovered via the PVC-backed event log and resumeServerSessions)"
   restart_checkpointd_server_pod
   log "  pod is back -- confirming both tasks resumed"
-  pollTaskNotTerminal "$LONG_POLL_URL" "$task_id_1" "$tenant_1" \
+  pollTaskNotTerminal "$LONG_POLL_URL" "$task_id_1" "$context_id_1" \
     || { dump_checkpointd_server_logs; fail "task $task_id_1 did not resume after the whole-pod crash (last response: $LAST_GET_OUT)"; }
-  pollTaskNotTerminal "$LONG_POLL_URL" "$task_id_2" "$tenant_2" \
+  pollTaskNotTerminal "$LONG_POLL_URL" "$task_id_2" "$context_id_2" \
     || { dump_checkpointd_server_logs; fail "task $task_id_2 did not resume after the whole-pod crash (last response: $LAST_GET_OUT)"; }
   log "  both tasks survived the whole-pod crash"
 
@@ -114,9 +114,9 @@ subtest_long_poll() {
     || fail "failed to POST the second notification"
 
   log "polling for both tasks to complete"
-  pollTaskState "$LONG_POLL_URL" "$task_id_1" "$tenant_1" TASK_STATE_COMPLETED \
+  pollTaskState "$LONG_POLL_URL" "$task_id_1" "$context_id_1" TASK_STATE_COMPLETED \
     || { dump_checkpointd_server_logs; dump_harness_worker_logs; run_kubectl_ate get actors -a "$ATESPACE" >&2 || true; fail "task $task_id_1 never reached TASK_STATE_COMPLETED (last response: $LAST_GET_OUT)"; }
-  pollTaskState "$LONG_POLL_URL" "$task_id_2" "$tenant_2" TASK_STATE_COMPLETED \
+  pollTaskState "$LONG_POLL_URL" "$task_id_2" "$context_id_2" TASK_STATE_COMPLETED \
     || { dump_checkpointd_server_logs; dump_harness_worker_logs; run_kubectl_ate get actors -a "$ATESPACE" >&2 || true; fail "task $task_id_2 never reached TASK_STATE_COMPLETED (last response: $LAST_GET_OUT)"; }
   log "  both long-poll tasks completed, triggered entirely from outside the cluster"
 

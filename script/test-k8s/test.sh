@@ -52,8 +52,8 @@
 #                             a non-graceful pod force-kill self-recovered by
 #                             the same-named replacement
 #   cancel-task               CancelTask against an actively RUNNING task
-#                             stops its relay loop and cleans up every actor
-#                             it visited, not just records Canceled
+#                             runs it to its end and keeps every actor it
+#                             visited for the context's next task
 #   hanging-instance-salvage  an instance's own process is paused (SIGSTOP,
 #                             never crashes) while owning a RUNNING session --
 #                             confirms Kubernetes' livenessProbe and
@@ -71,8 +71,8 @@
 #   CHECKPOINTD_K8S_REGISTRY        Registry to push images to (default: the shared "kind-registry")
 #   KIND_CLUSTER_NAME            kind cluster to create (default: checkpointd-test-k8s)
 #   KIND_WORKER_NODES            Worker nodes alongside the one control-plane (default: 3)
-#   SUBSTRATE_REPO               Agent Substrate git remote to clone (default: upstream)
-#   SUBSTRATE_BRANCH             Branch to clone (default: main)
+#   SUBSTRATE_REPO               Agent Substrate git remote to clone (default: kagent's Substrate fork, which checkpointd is built against)
+#   SUBSTRATE_BRANCH             Branch or tag to clone (default: v1.0.0)
 #   SUBSTRATE_COMMIT             Commit to check out and verify (default: pinned)
 #   ATE_INSTALL_ROLLOUT_TIMEOUT  Per-component rollout timeout (default: 180s)
 #   KEEP_CLUSTER                 If "1", don't delete the cluster or scratch checkout on exit
@@ -95,14 +95,19 @@ export KIND_CLUSTER_NAME
 KUBECTL_CONTEXT="kind-${KIND_CLUSTER_NAME}"
 export KUBECTL_CONTEXT
 
-SUBSTRATE_REPO="${SUBSTRATE_REPO:-https://github.com/agent-substrate/substrate}"
-SUBSTRATE_BRANCH="${SUBSTRATE_BRANCH:-main}"
+SUBSTRATE_REPO="${SUBSTRATE_REPO:-https://github.com/kagent-dev/substrate}"
+SUBSTRATE_BRANCH="${SUBSTRATE_BRANCH:-v1.0.0}"
 # Pinned to a recent agent-substrate/substrate commit for reproducibility.
-SUBSTRATE_COMMIT="${SUBSTRATE_COMMIT:-10a1bfb2f58039608a0b8419379714945e4d65ac}"
+SUBSTRATE_COMMIT="${SUBSTRATE_COMMIT:-563df06f6be751c101539986896c17c55aa22a9d}"
 
 # Longer than install-ate-kind.sh's own default, to give a kind cluster's first install more room.
 ATE_INSTALL_ROLLOUT_TIMEOUT="${ATE_INSTALL_ROLLOUT_TIMEOUT:-180s}"
 export ATE_INSTALL_ROLLOUT_TIMEOUT
+# kagent's Substrate fork requires choosing an egress credential provider, and no actor here injects credentials.
+if [[ -z "${ATE_CREDENTIAL_PROVIDER:-}" ]]; then
+  ATE_CREDENTIAL_PROVIDER='{"enabled":false}'
+fi
+export ATE_CREDENTIAL_PROVIDER
 
 PORT_FORWARD_PID=""
 TESTSERVER_PORT_FORWARD_PID=""
@@ -312,14 +317,18 @@ if ! curl -fsS "http://$REGISTRY/v2/_catalog" >/dev/null 2>&1; then
 fi
 
 log "installing Agent Substrate (ate-system, atenet) -- this is the slow part (rollout timeout: $ATE_INSTALL_ROLLOUT_TIMEOUT)"
-(cd "$SUBSTRATE_DIR" && NO_DEV_ENV=true KO_DOCKER_REPO="$REGISTRY" \
-  ./hack/install-ate-kind.sh --deploy-ate-system --deploy-atenet) \
+# The published images of the release are installed, as kagent's install does, instead of building each with ko.
+# checkpointd manages the test atespace's actors as a bootstrap owner, next to the ate-client identity kubectl-ate uses.
+# atenet-router admits checkpointd's pod certificate, through which it reaches the actors.
+(cd "$SUBSTRATE_DIR" && NO_DEV_ENV=true \
+  ATE_API_AUTHZ_BOOTSTRAP_OWNERS="system:serviceaccount:ate-system:ate-client,system:serviceaccount:$NS:checkpointd-server" \
+  ATE_INGRESS_ALLOWED_SPIFFE_IDS="spiffe://cluster.local/ns/$NS/sa/checkpointd-server" \
+  go run ./cmd/ate-setup --kind --rollout-timeout "$ATE_INSTALL_ROLLOUT_TIMEOUT" \
+    --image-repo ghcr.io/kagent-dev/substrate --image-tag "$SUBSTRATE_BRANCH" \
+    deploy ate-system --sandbox-classes=gvisor) \
   || fail "Agent Substrate install failed"
 
-log "resolving and pushing the ateom-gvisor worker image via ko"
-# run-tool.sh runs Agent Substrate's own pinned `ko` build, rather than relying on a system-installed one.
-ATEOM_IMAGE="$(cd "$SUBSTRATE_DIR" && KO_DOCKER_REPO="$REGISTRY" ./hack/run-tool.sh ko build ./cmd/ateom-gvisor)"
-[[ "$ATEOM_IMAGE" == "$REGISTRY"/* ]] || fail "ko build didn't print a resolved image reference (got: $ATEOM_IMAGE)"
+ATEOM_IMAGE="ghcr.io/kagent-dev/substrate/ateworker-gvisor:$SUBSTRATE_BRANCH"
 log "  using ateomImage: $ATEOM_IMAGE"
 
 # --- Build and push images ----------------------------------------------------

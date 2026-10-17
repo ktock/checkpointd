@@ -17,6 +17,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/ktock/checkpointd/internal/harness"
@@ -24,7 +25,7 @@ import (
 
 type dummyHarness struct{}
 
-func (d *dummyHarness) Start(ctx context.Context, conversationID string, config []byte) (harness.Execution, error) {
+func (d *dummyHarness) Start(ctx context.Context, conversationID string, config []byte, resume harness.ResumePoint) (harness.Execution, error) {
 	return nil, nil
 }
 
@@ -130,5 +131,28 @@ func TestRegistry_Replace(t *testing.T) {
 	// A defaultID absent from the replacement set is rejected.
 	if err := r.Replace(map[string]harness.Harness{"fresh": fresh}, "missing"); err == nil {
 		t.Error("Replace(defaultID not in set): expected error, got nil")
+	}
+}
+
+// TestRegistry_MissHandlerRegisters confirms a lookup of an unregistered harness asks the miss handler once, and finds what it registered.
+func TestRegistry_MissHandlerRegisters(t *testing.T) {
+	r := NewRegistry()
+	var asked []string
+	r.SetMissHandler(func(id string) {
+		asked = append(asked, id)
+		if id == "team/agent@rev2" {
+			if err := r.Replace(map[string]harness.Harness{"team/agent@rev2": nil}, ""); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	if _, err := r.Harness("team/agent@rev2"); err != nil {
+		t.Fatalf("Harness after the miss handler registered it = %v", err)
+	}
+	if _, err := r.Harness("team/other"); !errors.Is(err, ErrHarnessNotFound) {
+		t.Fatalf("Harness the miss handler never found = %v, want ErrHarnessNotFound", err)
+	}
+	if want := []string{"team/agent@rev2", "team/other"}; !slices.Equal(asked, want) {
+		t.Errorf("miss handler asked for %v, want %v", asked, want)
 	}
 }

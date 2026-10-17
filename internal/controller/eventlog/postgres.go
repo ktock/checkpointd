@@ -41,9 +41,9 @@ func OpenPostgresEventLog(dsn string) (EventLog, error) {
 	}
 
 	// Create tables if they don't exist, serialized across replicas via an
-	// advisory lock -- see withPostgresSchemaLock's own doc comment for why
+	// advisory lock -- see WithPostgresSchemaLock's own doc comment for why
 	// CREATE TABLE IF NOT EXISTS alone isn't safe here.
-	if err := withPostgresSchemaLock(ctx, db, func(tx *sql.Tx) error {
+	if err := WithPostgresSchemaLock(ctx, db, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `
 			CREATE TABLE IF NOT EXISTS conversation_log (
 				conversation_id TEXT NOT NULL,
@@ -62,7 +62,7 @@ func OpenPostgresEventLog(dsn string) (EventLog, error) {
 	return &sqlEventLog{db: db, dialect: "postgres"}, nil
 }
 
-// withPostgresSchemaLock runs fn once, inside a single Postgres transaction
+// WithPostgresSchemaLock runs fn once, inside a single Postgres transaction
 // holding a transaction-scoped advisory lock, to serialize first-time schema
 // creation when multiple checkpointd replicas start against the same fresh
 // Postgres database at once. Without this, CREATE TABLE IF NOT EXISTS isn't
@@ -77,7 +77,7 @@ func OpenPostgresEventLog(dsn string) (EventLog, error) {
 // not to the whole database) and release automatically on commit, rollback,
 // or the connection simply closing -- so a crash mid-DDL can never leave it
 // stuck held.
-func withPostgresSchemaLock(ctx context.Context, db *sql.DB, fn func(*sql.Tx) error) error {
+func WithPostgresSchemaLock(ctx context.Context, db *sql.DB, fn func(*sql.Tx) error) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("postgres_eventlog: begin schema-creation transaction: %w", err)

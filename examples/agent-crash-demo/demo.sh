@@ -171,7 +171,7 @@ start_port_forward() {
 
 AGENT_URL=""
 TASK_ID=""
-TENANT=""
+CONTEXT_ID=""
 
 # waitForAgentReady polls chat-agent's AgentCard endpoint until it responds, or fails after 3 minutes.
 waitForAgentReady() {
@@ -189,7 +189,7 @@ POLL_OUT=""
 pollUntilStopped() {
   local i cur state
   for i in $(seq 1 100); do
-    runA2A "$A2A_CLI" --transport jsonrpc --timeout 30s get task "$AGENT_URL" "$TASK_ID" --tenant "$TENANT" -o json \
+    runA2A "$A2A_CLI" --transport jsonrpc --timeout 30s get task "$AGENT_URL" "$TASK_ID" -o json \
       || { start_port_forward; sleep 2; continue; }
     cur="$CMD_OUT"
     state="$(echo "$cur" | jq -r '.status.state // empty' 2>/dev/null)"
@@ -207,12 +207,12 @@ pollUntilStopped() {
 # SEND_TIMEOUT is generous enough for a cold turn with two actor starts, two completions, and a possible crash-and-recovery cycle.
 SEND_TIMEOUT="240s"
 
-# send sets REPLY to chat-agent's reply text and updates TASK_ID/TENANT, and must be called as a plain statement, never in a subshell.
+# send sets REPLY to chat-agent's reply text and updates TASK_ID/CONTEXT_ID, and must be called as a plain statement, never in a subshell.
 REPLY=""
 send() {
   local text=$1 out attempt
   local -a cmd=("$A2A_CLI" --transport jsonrpc --timeout "$SEND_TIMEOUT" send "$AGENT_URL" -o json)
-  [[ -n "$TASK_ID" ]] && cmd+=(--task "$TASK_ID" --tenant "$TENANT")
+  [[ -n "$TASK_ID" ]] && cmd+=(--task "$TASK_ID")
   cmd+=("$text")
   log "running: ${cmd[*]}"
 
@@ -222,7 +222,7 @@ send() {
       || fail "first send(\"$text\") got no reply within $SEND_TIMEOUT: $(tr '\n' ' ' <<<"$CMD_OUT")"
     out="$CMD_OUT"
     TASK_ID="$(echo "$out" | jq -r '.id // empty')"
-    TENANT="$(echo "$out" | jq -r '.metadata["checkpointd-tenant"] // empty')"
+    CONTEXT_ID="$(echo "$out" | jq -r '.contextId // empty')"
     [[ -n "$TASK_ID" ]] || fail "send(\"$text\") returned no task id: $(tr '\n' ' ' <<<"$out")"
     REPLY="$(echo "$out" | jq -r '.status.message.parts[0].text')"
     return

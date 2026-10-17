@@ -124,6 +124,16 @@ func (l *sqlEventLog) Events(ctx context.Context, conversationID string) (events
 	return events, nil
 }
 
+// LastSessionStep returns the session_step of the session's last event, or 0 before it has any.
+func (l *sqlEventLog) LastSessionStep(ctx context.Context, sessionID string) (step int64, err error) {
+	ctx, endSpan := l.startSpan(ctx, "LastSessionStep", sessionID)
+	defer func() { endSpan(err) }()
+	if err := l.db.QueryRowContext(ctx, "SELECT COALESCE(MAX(session_step), 0) FROM conversation_log WHERE session_id = $1", sessionID).Scan(&step); err != nil {
+		return 0, fmt.Errorf("eventlog: last step of session %s: %w", sessionID, err)
+	}
+	return step, nil
+}
+
 // EventsBySessionID retrieves all events from the database for a session.
 func (l *sqlEventLog) EventsBySessionID(ctx context.Context, sessionID string) (events []*proto.StepEvent, err error) {
 	ctx, endSpan := l.startSpan(ctx, "EventsBySessionID", sessionID)

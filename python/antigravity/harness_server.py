@@ -44,6 +44,17 @@ from google.antigravity.types import Text, Thought, ToolCall
 # conversation creation.
 _NON_AGENT_CONFIG_FIELDS = frozenset({"conversation_id", "save_dir"})
 
+# The token checkpointd stamped this process with, kept only in memory so a fresh boot loses it.
+_incarnation = ""
+
+
+def claim_incarnation(token: str) -> str:
+    """Adopts token when this process holds none, and returns the token it holds."""
+    global _incarnation
+    if not _incarnation:
+        _incarnation = token
+    return _incarnation
+
 
 class AgentConfigError(ValueError):
     """Raised when request agent_config is not a valid overlay."""
@@ -200,6 +211,10 @@ class AntigravityHarnessServiceServicer(ax_pb2_grpc.HarnessServiceServicer):
             return LocalAgentConfig(**values)
         except (TypeError, ValueError) as exc:
             raise AgentConfigError(str(exc)) from exc
+
+    async def ClaimIncarnation(self, request, context):
+        """Serves the process-wide token checkpointd checks a resumed process by."""
+        return ax_pb2.ClaimIncarnationResponse(token=claim_incarnation(request.token))
 
     async def Connect(self, request_iterator, context):
         # Each HarnessRequest{start} drives one stateless turn; the stream stays

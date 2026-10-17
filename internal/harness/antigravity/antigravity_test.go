@@ -21,6 +21,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ktock/checkpointd/internal/harness"
 	"github.com/ktock/checkpointd/internal/harness/harnesstest"
 	"github.com/ktock/checkpointd/proto"
 )
@@ -36,7 +37,7 @@ func TestRun_AutoStartFalse_ServerOK_Succeeds(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 
-	exec, err := harnessClient.Start(context.Background(), "conv-test", antigravityAgentConfig)
+	exec, err := harnessClient.Start(context.Background(), "conv-test", antigravityAgentConfig, harness.ResumePoint{})
 	if err != nil {
 		t.Fatalf("failed to start execution: %v", err)
 	}
@@ -81,7 +82,7 @@ func TestRun_AutoStartFalse_ServerErrorFrame_Fails(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 
-	exec, _ := harnessClient.Start(context.Background(), "conv-test", antigravityAgentConfig)
+	exec, _ := harnessClient.Start(context.Background(), "conv-test", antigravityAgentConfig, harness.ResumePoint{})
 	defer exec.Close(context.Background())
 
 	if err := exec.Queue(context.Background(), userStep("Hi")); err != nil {

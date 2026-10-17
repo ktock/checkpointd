@@ -1,0 +1,187 @@
+# Copyright 2026 checkpointd authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# checkpointd, replicated on the shared PostgreSQL event log, running underneath kagent.
+# kagent's gateway forwards the calls of Agents whose Harness's delegationURL names this Service (see 30-harnesses.yaml).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: checkpointd-server
+  namespace: kagent-agent-crash-demo
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: checkpointd-server
+  namespace: kagent-agent-crash-demo
+rules:
+  # The salvage loop checks whether the replica that owns a session still exists.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get"]
+  # --discover-kagent finds the kagent Agents it runs from their status.
+  - apiGroups: ["api.kagent.dev"]
+    resources: ["agents"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: checkpointd-server
+  namespace: kagent-agent-crash-demo
+subjects:
+  - kind: ServiceAccount
+    name: checkpointd-server
+    namespace: kagent-agent-crash-demo
+roleRef:
+  kind: Role
+  name: checkpointd-server
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: checkpointd-server
+  namespace: kagent-agent-crash-demo
+  labels:
+    app: checkpointd-server
+spec:
+  serviceName: checkpointd-server
+  replicas: 2
+  selector:
+    matchLabels:
+      app: checkpointd-server
+  template:
+    metadata:
+      labels:
+        app: checkpointd-server
+    spec:
+      serviceAccountName: checkpointd-server
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: checkpointd-server
+          image: "${CHECKPOINTD_IMAGE}"
+          command:
+            - /checkpointd-app/checkpointd
+            - --config=/etc/checkpointd/checkpointd.yaml
+            # Serves the kagent Agents whose Harness sets checkpointd, at /agents/{namespace}/{name}/.
+            - --discover-kagent
+            # Scopes discovery to this demo's namespace, which kagent also uses as the Agents' atespace.
+            - --discover-atespace=kagent-agent-crash-demo
+            # Each committed turn is published to kagent's TaskStore here.
+            - --kagent-addr=kagent-controller.kagent.svc:8083
+            - --addr=:80
+            - --base-url=http://checkpointd-server.kagent-agent-crash-demo.svc:80
+            - --substrate-ca-file=/var/run/secrets/ate-system/ca.crt
+            # atenet-router admits only clients with a pod identity certificate it allows.
+            - --substrate-router-cert-file=/var/run/secrets/atenet-router/credential-bundle.pem
+            - --substrate-router-ca-file=/var/run/secrets/atenet-router/router-ca.pem
+            - --pod-name=$(POD_NAME)
+            - --pod-uid=$(POD_UID)
+            - --owner-salvage-interval=30s
+            - --cancellation-salvage-interval=30s
+            - --termination-salvage-interval=30s
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+          ports:
+            - containerPort: 80
+              name: http
+          resources:
+            requests:
+              cpu: 500m
+              memory: 256Mi
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 80
+            initialDelaySeconds: 2
+            periodSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 80
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 3
+          restartPolicy: Never
+          volumeMounts:
+            - name: checkpointd-config
+              mountPath: /etc/checkpointd
+            - name: ate-token
+              mountPath: /var/run/secrets/ate-system
+              readOnly: true
+            - name: atenet-router-client
+              mountPath: /var/run/secrets/atenet-router
+              readOnly: true
+            - name: kagent-token
+              mountPath: /var/run/secrets/kagent
+              readOnly: true
+      volumes:
+        - name: checkpointd-config
+          configMap:
+            name: checkpointd-config
+        # checkpointd authenticates to kagent's runtime API as this ServiceAccount, which each delegated Harness names.
+        - name: kagent-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  audience: kagent-invocation
+                  expirationSeconds: 3600
+        - name: atenet-router-client
+          projected:
+            sources:
+              - podCertificate:
+                  signerName: podidentity.podcert.ate.dev/identity
+                  keyType: ECDSAP256
+                  credentialBundlePath: credential-bundle.pem
+              - clusterTrustBundle:
+                  signerName: servicedns.podcert.ate.dev/identity
+                  labelSelector:
+                    matchLabels:
+                      podcert.ate.dev/canarying: live
+                  path: router-ca.pem
+        - name: ate-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  audience: api.ate-system.svc
+                  expirationSeconds: 3600
+              - clusterTrustBundle:
+                  signerName: servicedns.podcert.ate.dev/identity
+                  labelSelector:
+                    matchLabels:
+                      podcert.ate.dev/canarying: live
+                  path: ca.crt
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: checkpointd-server
+  namespace: kagent-agent-crash-demo
+spec:
+  selector:
+    app: checkpointd-server
+  ports:
+    - port: 80
+      targetPort: 80
+      name: http

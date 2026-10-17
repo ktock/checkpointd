@@ -23,8 +23,11 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/agent-substrate/substrate/pkg/proto/ateapipb"
+	config "github.com/ktock/checkpointd/internal/config/checkpointd"
+	"github.com/ktock/checkpointd/internal/controller"
+	"github.com/ktock/checkpointd/internal/harness"
 	"github.com/ktock/checkpointd/internal/harness/substrate"
+	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/protobuf/encoding/protojson"
 	"gopkg.in/yaml.v3"
 )
@@ -231,6 +234,82 @@ func TestDiscoveryState_ChangedOnlyOnRealChange(t *testing.T) {
 	}
 }
 
+// TestAgentCardStoreLookup_RediscoversUnknownAgent checks that an agent created after the last pass is found on its first request.
+func TestAgentCardStoreLookup_RediscoversUnknownAgent(t *testing.T) {
+	var agents []string
+	passes := 0
+	discover := func(context.Context) (map[string]harness.Harness, map[string]*config.AgentCardConfig, []string, error) {
+		passes++
+		cards := make(map[string]*config.AgentCardConfig)
+		for _, a := range agents {
+			cards[a] = &config.AgentCardConfig{Name: a}
+		}
+		return nil, cards, agents, nil
+	}
+	d := newDiscoveryChain(controller.NewRegistry())
+	d.register(discover)
+	if err := d.pass(t.Context()); err != nil {
+		t.Fatalf("initial pass: %v", err)
+	}
+	cards := d.cards
+
+	agents = []string{"ns/new"}
+	if c, ok := cards.lookup(t.Context(), "ns/new"); !ok || c.Name != "ns/new" {
+		t.Errorf("lookup(ns/new) = %v, %v, want the agent created after the last pass", c, ok)
+	}
+	if passes != 2 {
+		t.Errorf("passes = %d, want 2 (one extra for the unknown agent)", passes)
+	}
+	if _, ok := cards.lookup(t.Context(), "ns/new"); !ok || passes != 2 {
+		t.Errorf("lookup of a known agent: ok = %v, passes = %d, want true without a new pass", ok, passes)
+	}
+	if _, ok := cards.lookup(t.Context(), "ns/missing"); ok || passes != 3 {
+		t.Errorf("lookup of a missing agent: ok = %v, passes = %d, want false after one more pass", ok, passes)
+	}
+}
+
+// TestDiscoveryChain_MergesDiscoveries confirms a pass serves the agents of every registered discovery, keeping the first one's agent for a duplicate ID.
+func TestDiscoveryChain_MergesDiscoveries(t *testing.T) {
+	discovery := func(agents ...string) discoverFunc {
+		return func(context.Context) (map[string]harness.Harness, map[string]*config.AgentCardConfig, []string, error) {
+			harnesses := make(map[string]harness.Harness)
+			cards := make(map[string]*config.AgentCardConfig)
+			for _, a := range agents {
+				harnesses[a] = &fakeHarness{}
+				cards[a] = &config.AgentCardConfig{Name: a, Description: agents[0]}
+			}
+			return harnesses, cards, agents, nil
+		}
+	}
+	reg := controller.NewRegistry()
+	d := newDiscoveryChain(reg)
+	d.register(discovery("templates", "shared"))
+	d.register(discovery("kagent", "shared"))
+	if err := d.pass(t.Context()); err != nil {
+		t.Fatalf("pass: %v", err)
+	}
+	for _, id := range []string{"templates", "kagent", "shared"} {
+		if _, err := reg.Harness(id); err != nil {
+			t.Errorf("harness %q: %v, want registered", id, err)
+		}
+	}
+	if c, ok := d.cards.get("shared"); !ok || c.Description != "templates" {
+		t.Errorf("card of the duplicate agent = %+v, want the first discovery's", c)
+	}
+
+	failing := newDiscoveryChain(reg)
+	failing.register(discovery("other"))
+	failing.register(func(context.Context) (map[string]harness.Harness, map[string]*config.AgentCardConfig, []string, error) {
+		return nil, nil, nil, errors.New("listing failed")
+	})
+	if err := failing.pass(t.Context()); err == nil {
+		t.Fatal("pass with a failing discovery succeeded")
+	}
+	if _, err := reg.Harness("kagent"); err != nil {
+		t.Errorf("harness kagent after a failed pass: %v, want the previous agent set kept", err)
+	}
+}
+
 func TestCheckpointdAgentEnvVars(t *testing.T) {
 	tmpl := envTemplate("ns", "my-agent", map[string]string{
 		checkpointdAgentEnv:   "true",
@@ -307,13 +386,13 @@ func TestAgentsFromTemplates_EgressPolicyFromEnv(t *testing.T) {
 		envTemplate("ns", "needs-egress", map[string]string{
 			checkpointdAgentEnv:        "true",
 			checkpointdAgentCardEnv:    validCard,
-			checkpointdEgressPolicyEnv: `{"rules":[{"hostnames":{"patterns":["llama.ns.svc"]}}]}`,
+			checkpointdEgressPolicyEnv: `{"rules":[{"http":{"hostnames":["llama.ns.svc"]}}]}`,
 		}),
 		envTemplate("ns", "no-egress", map[string]string{checkpointdAgentEnv: "true", checkpointdAgentCardEnv: validCard}),
 	}
 	harnesses, _ := agentsFromTemplates(templates, "", substrate.ControlAPIOptions{})
 	needs := harnesses["needs-egress"].(*substrate.SubstrateHarness)
-	if rules := needs.EgressPolicy().GetRules(); len(rules) != 1 || rules[0].GetHostnames().GetPatterns()[0] != "llama.ns.svc" {
+	if rules := needs.EgressPolicy().GetRules(); len(rules) != 1 || rules[0].GetHttp().GetHostnames()[0] != "llama.ns.svc" {
 		t.Errorf("needs-egress policy rules = %v, want the configured rule", rules)
 	}
 	if got := harnesses["no-egress"].(*substrate.SubstrateHarness).EgressPolicy(); got != nil {
@@ -384,15 +463,10 @@ containers:
       - name: CHECKPOINTD_EGRESS_POLICY
         value: |
           rules:
-            - hostnames:
-                patterns: ["llama.team-ns.svc"]
+            - http:
+                hostnames: ["llama.team-ns.svc"]
 snapshotConfig:
-  onPause: SNAPSHOT_CONTENT_SCOPE_FULL
-  onCommit: SNAPSHOT_CONTENT_SCOPE_FULL
-  storageLocation: "gs://ate-snapshots/team-ns/chat/"
-sandboxConfig:
-  sandboxClass: SANDBOX_CLASS_GVISOR
-  configName: gvisor-default
+  preferredFidelity: SNAPSHOT_FIDELITY_MEMORY
 ---
 metadata:
   atespace: team-atespace
@@ -421,7 +495,7 @@ func TestAgentsFromTemplates_ManifestYAMLRoundTrip(t *testing.T) {
 		t.Errorf("card = %+v, want the manifest's AgentCard", cards["chat"])
 	}
 	rules := chat.EgressPolicy().GetRules()
-	if len(rules) != 1 || !slices.Equal(rules[0].GetHostnames().GetPatterns(), []string{"llama.team-ns.svc"}) {
+	if len(rules) != 1 || !slices.Equal(rules[0].GetHttp().GetHostnames(), []string{"llama.team-ns.svc"}) {
 		t.Errorf("egress policy rules = %v, want the manifest's llama hostname rule", rules)
 	}
 }

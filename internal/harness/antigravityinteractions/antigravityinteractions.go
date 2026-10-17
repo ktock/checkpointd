@@ -242,7 +242,7 @@ func newWithHTTPClient(cfg AntigravityInteractionsConfig, hc *http.Client) (*Ant
 // Start implements Harness.Start. It loads any previously persisted resume
 // cursor for conversationID so the returned Execution resumes the existing
 // interaction chain instead of starting a new one.
-func (h *AntigravityInteractionsHarness) Start(ctx context.Context, conversationID string, config []byte) (harness.Execution, error) {
+func (h *AntigravityInteractionsHarness) Start(ctx context.Context, conversationID string, config []byte, resume harness.ResumePoint) (harness.Execution, error) {
 	e := &antigravityInteractionsExecution{
 		harness:        h,
 		conversationID: conversationID,
@@ -304,8 +304,8 @@ func (e *antigravityInteractionsExecution) Queue(ctx context.Context, steps ...*
 }
 
 // Checkpoint implements Execution.Checkpoint. Unimplemented on Antigravity(TODO).
-func (e *antigravityInteractionsExecution) Checkpoint(ctx context.Context) error {
-	return fmt.Errorf("unimplemented")
+func (e *antigravityInteractionsExecution) Checkpoint(ctx context.Context) (harness.Checkpoint, error) {
+	return harness.Checkpoint{}, fmt.Errorf("unimplemented")
 }
 
 // Close implements Execution.Close.

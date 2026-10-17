@@ -1,0 +1,38 @@
+# Copyright 2026 checkpointd authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Workers for both agents' actors.
+# kagent places a Harness's actors on the pool named by its workerPoolRef through these two labels.
+apiVersion: ate.dev/v1
+kind: WorkerPool
+metadata:
+  name: kagent-agent-crash-demo
+  namespace: kagent-agent-crash-demo
+  labels:
+    kagent.dev/worker-pool-name: kagent-agent-crash-demo
+    kagent.dev/worker-pool-namespace: kagent-agent-crash-demo
+spec:
+  replicas: 8
+  workerImage: "${ATEOM_IMAGE}"
+  sandboxClasses:
+    - name: gvisor
+  template:
+    resources:
+      # Each worker's limits are the capacity its actors share, which fits one actor at kagent's default 1 CPU and 1Gi.
+      limits:
+        cpu: "2"
+        memory: 2Gi
+      requests:
+        cpu: 100m
+        memory: 256Mi

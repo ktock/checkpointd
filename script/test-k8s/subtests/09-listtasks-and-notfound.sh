@@ -14,12 +14,12 @@
 
 # subtest_listtasks_and_notfound checks ListTasks and GetTask for an unknown id against a real cluster.
 subtest_listtasks_and_notfound() {
-  local send_resp task_id tenant
+  local send_resp task_id context_id
   send_resp="$(a2a_cli send "$ECHO_URL" -o json "hello-listtasks")" || fail "a2a send failed"
   task_id="$(echo "$send_resp" | jq -r '.id')"
   [[ -n "$task_id" && "$task_id" != "null" ]] || fail "SendMessage did not return a task id (full response: $send_resp)"
-  tenant="$(taskTenant "$send_resp")"
-  pollTaskState "$ECHO_URL" "$task_id" "$tenant" TASK_STATE_COMPLETED \
+  context_id="$(taskContext "$send_resp")"
+  pollTaskState "$ECHO_URL" "$task_id" "$context_id" TASK_STATE_COMPLETED \
     || { dump_checkpointd_server_logs; fail "task $task_id never reached TASK_STATE_COMPLETED (last response: $LAST_GET_OUT)"; }
 
   local list_resp list_state

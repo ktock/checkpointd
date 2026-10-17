@@ -27,6 +27,7 @@ import (
 	"sync"
 	"syscall"
 
+	harnessruntime "github.com/ktock/checkpointd/harness"
 	"github.com/ktock/checkpointd/internal/harness"
 	"github.com/ktock/checkpointd/proto"
 	"google.golang.org/grpc"
@@ -113,22 +114,31 @@ func serveReadyz(host string, readyzPort int) *http.Server {
 // client sends HarnessRequest{start} (and may send one HarnessRequest{cancel}
 // mid-stream); the server streams zero or more HarnessResponse{outputs} frames
 // terminated by exactly one HarnessResponse{end}.
-func (s *server) Connect(stream proto.HarnessService_ConnectServer) error {
-	ctx, cancel := context.WithCancel(stream.Context())
+// ClaimIncarnation implements proto.HarnessService with the process-wide token checkpointd stamps this process with.
+func (s *server) ClaimIncarnation(_ context.Context, req *proto.ClaimIncarnationRequest) (*proto.ClaimIncarnationResponse, error) {
+	return &proto.ClaimIncarnationResponse{Token: harnessruntime.ClaimIncarnation(req.GetToken())}, nil
+}
+
+func (s *server) Connect(rawStream proto.HarnessService_ConnectServer) error {
+	ctx, cancel := context.WithCancel(rawStream.Context())
 	defer cancel()
 
 	// The first frame must be a start.
-	req, err := stream.Recv()
+	req, err := rawStream.Recv()
 	if err != nil {
 		return err
 	}
+	// Behind Substrate's router, heartbeats are how checkpointd learns this process died.
+	stream := &harness.HeartbeatStream{HarnessService_ConnectServer: rawStream}
+	stop := stream.Start(req.GetConversationId())
+	defer stop()
 	start := req.GetStart()
 	if start == nil {
 		return fmt.Errorf("first HarnessRequest must be a start frame")
 	}
 	convID := req.GetConversationId()
 
-	exec, err := s.h.Start(ctx, convID, start.GetAgentConfig())
+	exec, err := s.h.Start(ctx, convID, start.GetAgentConfig(), harness.ResumePoint{})
 	if err != nil {
 		return sendEnd(stream, convID, proto.State_STATE_FAILED, err)
 	}

@@ -38,6 +38,12 @@ message StepEvent {
   // session_id is an opaque, caller-assigned key grouping events across
   // potentially many conversation_ids.
   string session_id = 8;
+
+  // checkpoint_id names the checkpoint a turn's COMPLETED event committed,
+  // which a later start of the conversation checks it resumes from.
+  string checkpoint_id = 9;
+  // incarnation is the token of the process a turn's COMPLETED event committed the checkpoint of.
+  string incarnation = 10;
 }
 
 message HarnessStart {
@@ -78,11 +84,16 @@ message HarnessEnd {
   Error error = 2;
 }
 
+// HarnessHeartbeat tells checkpointd the harness process is still alive while a turn runs.
+// A proxy between checkpointd and the harness can answer transport keepalives itself, so only this proves the harness is alive.
+message HarnessHeartbeat {}
+
 message HarnessResponse {
   string conversation_id = 1;
   oneof type {
     HarnessOutputs outputs = 2;
     HarnessEnd end = 3;
+    HarnessHeartbeat heartbeat = 4;
   }
 }
 
@@ -92,6 +103,25 @@ service HarnessService {
   // mid-stream), and the server streams zero or more HarnessResponse{outputs}
   // frames terminated by exactly one HarnessResponse{end}.
   rpc Connect(stream HarnessRequest) returns (stream HarnessResponse);
+
+  // ClaimIncarnation makes a process that holds no incarnation token adopt
+  // the given one, and returns the token the process holds either way.
+  // checkpointd issues every token, and a process keeps its token only in
+  // memory, so a resumed process holding the token of the last checkpoint
+  // proves that its memory came back with it.
+  rpc ClaimIncarnation(ClaimIncarnationRequest) returns (ClaimIncarnationResponse);
+}
+
+// ClaimIncarnationRequest offers a token to a process that holds none.
+message ClaimIncarnationRequest {
+  // token is adopted only when the process holds no token yet; empty only asks.
+  string token = 1;
+}
+
+// ClaimIncarnationResponse reports the token the process holds.
+message ClaimIncarnationResponse {
+  // token is empty when the process holds none.
+  string token = 1;
 }
 
 // State represents the state of an execution

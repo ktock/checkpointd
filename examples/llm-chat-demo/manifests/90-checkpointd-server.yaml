@@ -76,9 +76,14 @@ spec:
             - --addr=:80
             - --base-url=http://checkpointd-server.checkpointd-llm-chat-demo.svc:80
             - --substrate-ca-file=/var/run/secrets/ate-system/ca.crt
+            # atenet-router admits only clients with a pod identity certificate it allows.
+            - --substrate-router-cert-file=/var/run/secrets/atenet-router/credential-bundle.pem
+            - --substrate-router-ca-file=/var/run/secrets/atenet-router/router-ca.pem
             - --pod-name=$(POD_NAME)
             - --pod-uid=$(POD_UID)
-            - --salvage-sweep-interval=30s
+            - --owner-salvage-interval=30s
+            - --cancellation-salvage-interval=30s
+            - --termination-salvage-interval=30s
           env:
             - name: POD_NAME
               valueFrom:
@@ -115,10 +120,26 @@ spec:
             - name: ate-token
               mountPath: /var/run/secrets/ate-system
               readOnly: true
+            - name: atenet-router-client
+              mountPath: /var/run/secrets/atenet-router
+              readOnly: true
       volumes:
         - name: checkpointd-config
           configMap:
             name: checkpointd-config
+        - name: atenet-router-client
+          projected:
+            sources:
+              - podCertificate:
+                  signerName: podidentity.podcert.ate.dev/identity
+                  keyType: ECDSAP256
+                  credentialBundlePath: credential-bundle.pem
+              - clusterTrustBundle:
+                  signerName: servicedns.podcert.ate.dev/identity
+                  labelSelector:
+                    matchLabels:
+                      podcert.ate.dev/canarying: live
+                  path: router-ca.pem
         - name: ate-token
           projected:
             sources:

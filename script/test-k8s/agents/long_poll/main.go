@@ -95,6 +95,11 @@ func longPollWorkflow(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter
 				yield(nil, err)
 				return
 			}
+			if task, ok := res.(*a2a.Task); ok && task.Status.State.Terminal() {
+				// checkpointd answers a canceled task's waiting call with a canceled task, so this task ends the same way.
+				yield(&a2a.Task{ID: info.TaskID, ContextID: info.ContextID, Status: a2a.TaskStatus{State: task.Status.State}}, nil)
+				return
+			}
 			msg, ok := res.(*a2a.Message)
 			if !ok || len(msg.Parts) == 0 {
 				yield(nil, fmt.Errorf("unexpected reply from long-wait: %v", res))

@@ -57,12 +57,12 @@ subtest_hanging_instance_salvage() {
   directURLh="http://127.0.0.1:$porth/agents/long-poll/"
 
   local HANG_WAIT_ID="hanging-instance-$(date +%s)"
-  local h_out h_task_id h_tenant
+  local h_out h_task_id h_context
   h_out="$(a2a_cli send --immediate "$directURLh" -o json "$HANG_WAIT_ID")" || { kill "$pidh" 2>/dev/null; fail "a2a send directly to $target_pod failed"; }
   h_task_id="$(echo "$h_out" | jq -r '.id // empty')"
-  h_tenant="$(taskTenant "$h_out")"
+  h_context="$(taskContext "$h_out")"
   [[ -n "$h_task_id" && "$h_task_id" != "null" ]] || { kill "$pidh" 2>/dev/null; fail "a2a send directly to $target_pod did not return a task id (output: $h_out)"; }
-  pollTaskNotTerminal "$directURLh" "$h_task_id" "$h_tenant" \
+  pollTaskNotTerminal "$directURLh" "$h_task_id" "$h_context" \
     || { kill "$pidh" 2>/dev/null; dumpAllCheckpointdServerLogs; fail "hanging-instance-salvage: task $h_task_id never reached a non-terminal (actively RUNNING) state on $target_pod"; }
   log "  task $h_task_id started on $target_pod and is actively RUNNING (long-poll's own retry loop against long-wait), owner_pod = $target_pod"
   kill "$pidh" 2>/dev/null; wait "$pidh" 2>/dev/null || true
@@ -97,7 +97,7 @@ subtest_hanging_instance_salvage() {
     || fail "failed to POST the notification"
 
   log "  polling for a surviving instance's salvage sweep to claim and complete task $h_task_id (no client request re-targets it, and $target_pod is never coming back under its own name -- this must happen purely from the periodic/startup salvage loop, not from any client-driven ClaimSession path or same-name self-recovery)"
-  pollTaskState "$LONG_POLL_URL" "$h_task_id" "$h_tenant" TASK_STATE_COMPLETED \
+  pollTaskState "$LONG_POLL_URL" "$h_task_id" "$h_context" TASK_STATE_COMPLETED \
     || { dumpAllCheckpointdServerLogs; fail "hanging-instance-salvage: task $h_task_id was never salvaged and completed by a surviving instance after $target_pod hung (last response: $LAST_GET_OUT)"; }
   log "  task $h_task_id was salvaged by a surviving instance's orphan-session salvage loop and completed correctly, even though $target_pod's own checkpointd process never crashed, panicked, or exited on its own"
 

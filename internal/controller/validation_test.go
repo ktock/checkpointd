@@ -45,6 +45,21 @@ func TestValidateID(t *testing.T) {
 			wantErr: false,
 		},
 		{
+			name:    "valid namespace/name",
+			id:      "team/chat-agent",
+			wantErr: false,
+		},
+		{
+			name:    "invalid nested path",
+			id:      "a/b/c",
+			wantErr: true,
+		},
+		{
+			name:    "invalid empty segment",
+			id:      "team/",
+			wantErr: true,
+		},
+		{
 			name:    "invalid space",
 			id:      "task id",
 			wantErr: true,
@@ -57,6 +72,20 @@ func TestValidateID(t *testing.T) {
 		{
 			name:    "empty",
 			id:      "",
+			wantErr: true,
+		},
+		{
+			name: "valid revision",
+			id:   "team/agent@04bba767393d",
+		},
+		{
+			name:    "invalid empty revision",
+			id:      "team/agent@",
+			wantErr: true,
+		},
+		{
+			name:    "invalid second revision",
+			id:      "team/agent@a@b",
 			wantErr: true,
 		},
 	}

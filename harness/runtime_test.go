@@ -34,6 +34,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ktock/checkpointd/internal/hop"
 	"github.com/ktock/checkpointd/proto"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -2275,5 +2276,240 @@ func TestAgentHarness_TurnIsAcceptedWithoutActorNameFile(t *testing.T) {
 	res := sendTurn(t, context.Background(), client, "actor-b", "agent", envNew(a2a.MessageRoleUser, "", "agent", "hi"))
 	if res.err != nil {
 		t.Fatalf("turn failed without an actor name file: %v", res.err)
+	}
+}
+
+// TestAgentHarness_AssignedTaskIDIsUsed confirms the task ID checkpointd assigns becomes execCtx.TaskID and the reply's task ID.
+func TestAgentHarness_AssignedTaskIDIsUsed(t *testing.T) {
+	var seen a2a.TaskID
+	executor := a2asrv.AgentExecutorFunc(func(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+		return func(yield func(a2a.Event, error) bool) {
+			seen = execCtx.TaskID
+			yield(&a2a.Task{Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}}, nil)
+		}
+	})
+	client := startTestHarness(t, NewAgentHarness(executor))
+	bootstrap := envNew(a2a.MessageRoleUser, "caller", "assigned", "hi")
+	bootstrap.TaskID = "assigned-task"
+	res := sendTurn(t, context.Background(), client, "conv-assigned", "assigned", bootstrap)
+	if res.err != nil {
+		t.Fatalf("sendTurn: %v", res.err)
+	}
+	if seen != "assigned-task" {
+		t.Errorf("execCtx.TaskID = %q, want the assigned ID", seen)
+	}
+	if res.msg.Data.Task == nil || res.msg.Data.Task.ID != "assigned-task" {
+		t.Errorf("reply task = %+v, want the assigned ID", res.msg.Data.Task)
+	}
+}
+
+// TestAgentHarness_NextTaskHasNoStoredTask confirms a context's next task gets no stored task, as in a2a-go, while a continuation of the earlier task still gets it.
+func TestAgentHarness_NextTaskHasNoStoredTask(t *testing.T) {
+	var stored *a2a.Task
+	executor := a2asrv.AgentExecutorFunc(func(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+		return func(yield func(a2a.Event, error) bool) {
+			stored = execCtx.StoredTask
+			yield(&a2a.Task{Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}}, nil)
+		}
+	})
+	client := startTestHarness(t, NewAgentHarness(executor))
+	first := envNew(a2a.MessageRoleUser, "", "agent", "one")
+	first.TaskID = "task-1"
+	reply := &hop.Envelope{From: "agent", Reply: true, StepID: first.StepID, Data: hop.Data{Task: &a2a.Task{ID: "task-1", Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}}, Type: hop.DataTypeTask}}
+
+	next := envNew(a2a.MessageRoleUser, "", "agent", "two")
+	next.TaskID = "task-2"
+	if res := sendTurn(t, context.Background(), client, "conv-next", "agent", first, reply, next); res.err != nil {
+		t.Fatalf("next task: %v", res.err)
+	}
+	if stored != nil {
+		t.Errorf("next task's stored task = %+v, want none", stored)
+	}
+
+	continuation := envNew(a2a.MessageRoleUser, "", "agent", "answer")
+	continuation.TaskID = "task-1"
+	if res := sendTurn(t, context.Background(), client, "conv-next", "agent", first, reply, continuation); res.err != nil {
+		t.Fatalf("continuation: %v", res.err)
+	}
+	if stored == nil || stored.ID != "task-1" {
+		t.Errorf("continuation's stored task = %+v, want task-1", stored)
+	}
+}
+
+// TestAgentHarness_TaskOtherThanAssignedIsRejected confirms an agent cannot claim a task ID other than the assigned one.
+func TestAgentHarness_TaskOtherThanAssignedIsRejected(t *testing.T) {
+	executor := a2asrv.AgentExecutorFunc(func(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+		return func(yield func(a2a.Event, error) bool) {
+			yield(&a2a.Task{ID: "agent-task", Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}}, nil)
+		}
+	})
+	client := startTestHarness(t, NewAgentHarness(executor))
+	bootstrap := envNew(a2a.MessageRoleUser, "caller", "mismatch", "hi")
+	bootstrap.TaskID = "assigned-task"
+	res := sendTurn(t, context.Background(), client, "conv-mismatch", "mismatch", bootstrap)
+	if res.err == nil {
+		t.Fatal("sendTurn succeeded, want an error for a task ID other than the assigned one")
+	}
+}
+
+// releasedExecutor blocks each execution until release closes, and records each execution it starts.
+type releasedExecutor struct {
+	started chan a2a.TaskID
+	release chan struct{}
+}
+
+func (e *releasedExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+	return func(yield func(a2a.Event, error) bool) {
+		e.started <- execCtx.TaskID
+		<-e.release
+		yield(&a2a.Task{ID: execCtx.TaskID, ContextID: execCtx.ContextID, Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}}, nil)
+	}
+}
+
+func (e *releasedExecutor) Cancel(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+	return func(yield func(a2a.Event, error) bool) {}
+}
+
+// TestAgentHarness_DroppedStreamKeepsTurnRunning confirms a turn whose stream drops keeps running, and a redelivery of the turn rejoins it instead of starting another execution.
+func TestAgentHarness_DroppedStreamKeepsTurnRunning(t *testing.T) {
+	executor := &releasedExecutor{started: make(chan a2a.TaskID, 2), release: make(chan struct{})}
+	client := startTestHarness(t, NewAgentHarness(executor))
+	bootstrap := envNew(a2a.MessageRoleUser, "", "first", "start")
+	bootstrap.TaskID = "t1"
+
+	ctx, drop := context.WithCancel(context.Background())
+	dropped := make(chan turnResult, 1)
+	go func() { dropped <- sendTurn(t, ctx, client, "conv", "first", bootstrap) }()
+	<-executor.started
+	drop()
+	<-dropped
+
+	rejoined := make(chan turnResult, 1)
+	go func() { rejoined <- sendTurn(t, context.Background(), client, "conv", "first", bootstrap) }()
+	select {
+	case id := <-executor.started:
+		t.Fatalf("the redelivery started another execution of %q, want it to rejoin the running turn", id)
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(executor.release)
+	if res := <-rejoined; res.err != nil || taskState(res.msg.Data) != a2a.TaskStateCompleted {
+		t.Errorf("rejoined turn = %+v, %v, want the running turn's completed task", res.msg, res.err)
+	}
+}
+
+// cancelingExecutor waits for input on its task, and records the stored task its Cancel gets.
+type cancelingExecutor struct {
+	canceled *a2a.Task
+	executed int
+}
+
+func (e *cancelingExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+	e.executed++
+	return func(yield func(a2a.Event, error) bool) {
+		task := &a2a.Task{ID: execCtx.TaskID, ContextID: execCtx.ContextID, Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}}
+		yield(task, nil)
+	}
+}
+
+func (e *cancelingExecutor) Cancel(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+	e.canceled = execCtx.StoredTask
+	return func(yield func(a2a.Event, error) bool) {
+		yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCanceled, nil), nil)
+	}
+}
+
+// TestAgentHarness_CancelHopRunsCancel confirms a hop that cancels the agent's waiting task runs the agent's AgentExecutor.Cancel on the stored task, as a2a-go's server does, instead of Execute.
+func TestAgentHarness_CancelHopRunsCancel(t *testing.T) {
+	executor := &cancelingExecutor{}
+	client := startTestHarness(t, NewAgentHarness(executor))
+	ctx := context.Background()
+
+	bootstrap := envNew(a2a.MessageRoleUser, "", "agent", "start")
+	bootstrap.TaskID = "task-1"
+	bootstrap.Data.Message.ContextID = "ctx-1"
+	waiting := sendTurn(t, ctx, client, "conv-cancel", "agent", bootstrap)
+	if waiting.err != nil || taskState(waiting.msg.Data) != a2a.TaskStateInputRequired {
+		t.Fatalf("first turn = %+v, %v, want the task waiting for input", waiting.msg, waiting.err)
+	}
+
+	cancel := &hop.Envelope{From: "", To: "agent", StepID: uuid.NewString(), TaskID: "task-1", Cancel: true}
+	res := sendTurn(t, ctx, client, "conv-cancel", "agent", bootstrap, waiting.msg, cancel)
+	if res.err != nil || taskState(res.msg.Data) != a2a.TaskStateCanceled || res.msg.Data.Task.ID != "task-1" {
+		t.Fatalf("cancel turn = %+v, %v, want task-1 canceled", res.msg, res.err)
+	}
+	if executor.canceled == nil || executor.canceled.ID != "task-1" || executor.canceled.Status.State != a2a.TaskStateInputRequired {
+		t.Errorf("Cancel got stored task %+v, want task-1 waiting for input", executor.canceled)
+	}
+	if executor.executed != 1 {
+		t.Errorf("Execute ran %d times, want only the first turn", executor.executed)
+	}
+}
+
+// cancelRecorder is an AgentExecutor whose Cancel records the task it was given and yields events.
+type cancelRecorder struct {
+	a2asrv.AgentExecutor
+	stored chan *a2a.Task
+	events func(execCtx *a2asrv.ExecutorContext) []a2a.Event
+}
+
+func (c *cancelRecorder) Cancel(_ context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+	c.stored <- execCtx.StoredTask
+	return func(yield func(a2a.Event, error) bool) {
+		for _, event := range c.events(execCtx) {
+			if !yield(event, nil) {
+				return
+			}
+		}
+	}
+}
+
+// TestAgentHarness_CancelAfterAnswer confirms the handler of a task whose last answer was final sees the task unfinished, and that a handler yielding nothing still answers with the canceled task and the task's last message.
+func TestAgentHarness_CancelAfterAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		events func(execCtx *a2asrv.ExecutorContext) []a2a.Event
+	}{
+		{"default handler", func(execCtx *a2asrv.ExecutorContext) []a2a.Event {
+			return []a2a.Event{a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCanceled, nil)}
+		}},
+		{"handler yields nothing", func(*a2asrv.ExecutorContext) []a2a.Event { return nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := &cancelRecorder{AgentExecutor: a2asrv.AgentExecutorFunc(echoExecutor), stored: make(chan *a2a.Task, 1), events: tc.events}
+			client := startTestHarness(t, NewAgentHarness(recorder))
+			answer := &hop.Envelope{From: "agent", Reply: true, StepID: "step-1", Data: hop.Data{Type: hop.DataTypeTask, Task: &a2a.Task{ID: "task-1", ContextID: "ctx-1", Status: a2a.TaskStatus{State: a2a.TaskStateCompleted, Message: a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("compensated"))}}}}
+			cancel := &hop.Envelope{To: "agent", TaskID: "task-1", Cancel: true, StepID: "step-2"}
+			res := sendTurn(t, context.Background(), client, "conv-1", "agent", answer, cancel)
+			if res.err != nil {
+				t.Fatalf("sendTurn: %v", res.err)
+			}
+			if stored := <-recorder.stored; stored == nil || stored.Status.State != a2a.TaskStateWorking {
+				t.Errorf("handler got task %+v, want it working", stored)
+			}
+			task := res.msg.Data.Task
+			if res.msg.To != "" || task == nil || task.ID != "task-1" || task.Status.State != a2a.TaskStateCanceled || text(task.Status.Message) != "compensated" {
+				t.Errorf("reply = %+v, want task-1 canceled with its last message", res.msg)
+			}
+		})
+	}
+}
+
+// TestTurnError_MarksInvalidAnswer confirms a turn whose agent gave an answer a2a doesn't allow is reported with hop.InvalidAgentResponseReason, and any other failure without it.
+func TestTurnError_MarksInvalidAnswer(t *testing.T) {
+	reason := func(err error) string {
+		st, _ := status.FromError(err)
+		for _, detail := range st.Details() {
+			if info, ok := detail.(*errdetails.ErrorInfo); ok {
+				return info.Reason
+			}
+		}
+		return ""
+	}
+	invalid := turnError(fmt.Errorf("invocation failed: %w", fmt.Errorf("agent yielded a Message after already claiming a Task: %w", a2a.ErrInvalidAgentResponse)))
+	if got := reason(invalid); got != hop.InvalidAgentResponseReason {
+		t.Errorf("an invalid answer is reported with reason %q, want %q", got, hop.InvalidAgentResponseReason)
+	}
+	if got := reason(turnError(errors.New("connection refused"))); got != "" {
+		t.Errorf("another failure is reported with reason %q, want none", got)
 	}
 }

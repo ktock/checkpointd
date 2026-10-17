@@ -22,8 +22,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ktock/checkpointd/internal/controller"
-	"github.com/ktock/checkpointd/internal/controller/eventlog"
+	"github.com/ktock/checkpointd/cmd/checkpointd/utils"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -82,6 +81,7 @@ func newPodExistenceChecker() (podExistenceChecker, error) {
 }
 
 func (c *clientsetPodExistenceChecker) PodExists(ctx context.Context, namespace, podName, uid string) (bool, error) {
+	// A get without a resource version is a consistent read, which salvaging another replica's sessions relies on, so it never sets one.
 	pod, err := c.cs.CoreV1().Pods(namespace).Get(ctx, podName, metav1.GetOptions{})
 	if err != nil {
 		if apierrors.IsNotFound(err) {
@@ -95,83 +95,20 @@ func (c *clientsetPodExistenceChecker) PodExists(ctx context.Context, namespace,
 	return pod.Status.Phase != corev1.PodFailed, nil
 }
 
-// sweepOrphanedSessions finds every session whose recorded (owner_pod,
-// owner_uid) no longer matches a currently live pod, and claims each for
-// (thisPod, thisUID), resuming its relay loop locally.
-func sweepOrphanedSessions(ctx context.Context, c *controller.Controller, el eventlog.EventLog, store *sqlTaskStore, registry *taskRegistry, checker podExistenceChecker, namespace, thisPod, thisUID string) (claimed int, err error) {
-	owners, err := store.ListDistinctActiveOwners(ctx)
-	if err != nil {
-		return 0, fmt.Errorf("salvage: listing distinct active owners: %w", err)
-	}
-	for _, owner := range owners {
-		if owner.pod == thisPod && owner.uid == thisUID {
-			continue // We're obviously alive.
-		}
-		alive, err := checker.PodExists(ctx, namespace, owner.pod, owner.uid)
-		if err != nil {
-			// Fail closed: never treat an ambiguous/transient API error as
-			// "not alive". Skip this owner, retry next sweep.
-			log.Infof("salvage: checking pod %s/%s (uid %s): %v", namespace, owner.pod, owner.uid, err)
-			continue
-		}
-		if alive {
-			continue
-		}
-		n, err := salvageSessionsOwnedBy(ctx, c, el, store, registry, owner.pod, owner.uid, thisPod, thisUID)
-		if err != nil {
-			return claimed, err
-		}
-		claimed += n
-	}
-	return claimed, nil
-}
-
-// salvageSessionsOwnedBy claims and resumes every non-terminal session
-// currently recorded as owned by exactly (podName, ownerUID) -- the caller
-// has already confirmed this specific incarnation is not currently alive.
-func salvageSessionsOwnedBy(ctx context.Context, c *controller.Controller, el eventlog.EventLog, store *sqlTaskStore, registry *taskRegistry, podName, ownerUID, thisPod, thisUID string) (claimed int, err error) {
-	pageToken := ""
-	for {
-		sessions, next, err := store.ListSessionsOwnedByPodUID(ctx, pageToken, podName, ownerUID)
-		if err != nil {
-			return claimed, fmt.Errorf("salvage: listing sessions owned by %s (uid %s): %w", podName, ownerUID, err)
-		}
-		for _, sess := range sessions {
-			ok, err := store.ClaimOrphanedSession(ctx, sess.id, thisPod, thisUID, ownerUID)
-			if err != nil {
-				log.Infof("salvage: claiming orphaned session %s: %v", sess.id, err)
-				continue
-			}
-			if !ok {
-				// Another instance's sweep (or that pod's own self-recovery,
-				// if it came back before we got here) already claimed it.
-				continue
-			}
-			log.Infof("salvage: session %s orphaned (previous owner %s/%s no longer live), claimed by %s/%s", sess.id, podName, ownerUID, thisPod, thisUID)
-			if err := resumeClaimedSession(ctx, c, el, store, registry, sess.id, sess.state); err != nil {
-				log.Infof("salvage: resuming claimed session %s: %v", sess.id, err)
-				mustRevertClaim(ctx, store, sess.id, podName, ownerUID, thisUID)
-				continue
-			}
-			claimed++
-		}
-		if next == "" {
-			break
-		}
-		pageToken = next
-	}
-	return claimed, nil
-}
-
-func runSalvageLoop(ctx context.Context, c *controller.Controller, el eventlog.EventLog, store *sqlTaskStore, registry *taskRegistry, checker podExistenceChecker, namespace, thisPod, thisUID string, interval time.Duration) {
+// runSweepLoop runs sweep every interval, and at once whenever wake fires, until ctx ends.
+// A draining replica takes no new sessions, so it skips sweeps and leaves the sessions to other replicas.
+func runSweepLoop(ctx context.Context, name string, sweep func(context.Context) (int, error), interval time.Duration, wake <-chan struct{}, draining func() bool) {
 	sweepOnce := func() {
-		n, err := sweepOrphanedSessions(ctx, c, el, store, registry, checker, namespace, thisPod, thisUID)
+		if draining != nil && draining() {
+			return
+		}
+		n, err := sweep(ctx)
 		if err != nil {
-			log.Infof("salvage: sweep failed: %v", err)
+			utils.Infof("%s: sweep failed: %v", name, err)
 			return
 		}
 		if n > 0 {
-			log.Infof("salvage: claimed and resumed %d orphaned session(s)", n)
+			utils.Infof("%s: claimed and resumed %d session(s)", name, n)
 		}
 	}
 	sweepOnce()
@@ -182,6 +119,8 @@ func runSalvageLoop(ctx context.Context, c *controller.Controller, el eventlog.E
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			sweepOnce()
+		case <-wake:
 			sweepOnce()
 		}
 	}

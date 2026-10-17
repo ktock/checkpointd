@@ -25,8 +25,8 @@
 # Env overrides:
 #   KIND_CLUSTER_NAME   kind cluster to create (default: checkpointd-agent-crash-demo)
 #   KIND_WORKER_NODES   Worker nodes alongside the one control-plane (default: 1)
-#   SUBSTRATE_REPO      Agent Substrate git remote to clone (default: upstream)
-#   SUBSTRATE_BRANCH    Branch to clone (default: main)
+#   SUBSTRATE_REPO      Agent Substrate git remote to clone (default: kagent's Substrate fork, which checkpointd is built against)
+#   SUBSTRATE_BRANCH    Branch or tag to clone (default: v0.5.0-alpha2)
 #   SUBSTRATE_COMMIT    Commit to check out (default: pinned)
 #   ATE_INSTALL_ROLLOUT_TIMEOUT  Per-component `kubectl rollout status` timeout (default: 180s)
 
@@ -51,11 +51,16 @@ export KIND_WORKER_NODES
 KUBECTL_CONTEXT="kind-${KIND_CLUSTER_NAME}"
 run_kubectl() { kubectl --context "$KUBECTL_CONTEXT" "$@"; }
 
-SUBSTRATE_REPO="${SUBSTRATE_REPO:-https://github.com/agent-substrate/substrate}"
-SUBSTRATE_BRANCH="${SUBSTRATE_BRANCH:-main}"
-SUBSTRATE_COMMIT="${SUBSTRATE_COMMIT:-10a1bfb2f58039608a0b8419379714945e4d65ac}"
+SUBSTRATE_REPO="${SUBSTRATE_REPO:-https://github.com/kagent-dev/substrate}"
+SUBSTRATE_BRANCH="${SUBSTRATE_BRANCH:-v1.0.0}"
+SUBSTRATE_COMMIT="${SUBSTRATE_COMMIT:-563df06f6be751c101539986896c17c55aa22a9d}"
 ATE_INSTALL_ROLLOUT_TIMEOUT="${ATE_INSTALL_ROLLOUT_TIMEOUT:-180s}"
 export ATE_INSTALL_ROLLOUT_TIMEOUT
+# kagent's Substrate fork requires choosing an egress credential provider, and no actor here injects credentials.
+if [[ -z "${ATE_CREDENTIAL_PROVIDER:-}" ]]; then
+  ATE_CREDENTIAL_PROVIDER='{"enabled":false}'
+fi
+export ATE_CREDENTIAL_PROVIDER
 
 log "checking docker, kind, kubectl, go, git, envsubst, jq"
 command -v docker >/dev/null 2>&1 || fail "docker not found on PATH"
@@ -97,11 +102,15 @@ if ! curl -fsS "http://$REGISTRY/v2/_catalog" >/dev/null 2>&1; then
 fi
 
 log "installing Agent Substrate (ate-system, atenet) -- this is the slow part (rollout timeout: $ATE_INSTALL_ROLLOUT_TIMEOUT)"
-# Agent Substrate's own install script waits on several rollouts in turn, typically ~2 minutes total.
+# The release's published images are installed; checkpointd manages actors as a bootstrap owner and reaches them through atenet-router.
 ate_installed=0
 for attempt in 1 2 3; do
-  if (cd "$SUBSTRATE_DIR" && NO_DEV_ENV=true KO_DOCKER_REPO="$REGISTRY" \
-    ./hack/install-ate-kind.sh --deploy-ate-system --deploy-atenet); then
+  if (cd "$SUBSTRATE_DIR" && NO_DEV_ENV=true \
+    ATE_API_AUTHZ_BOOTSTRAP_OWNERS="system:serviceaccount:ate-system:ate-client,system:serviceaccount:$NS:checkpointd-server" \
+    ATE_INGRESS_ALLOWED_SPIFFE_IDS="spiffe://cluster.local/ns/$NS/sa/checkpointd-server" \
+    go run ./cmd/ate-setup --kind --rollout-timeout "$ATE_INSTALL_ROLLOUT_TIMEOUT" \
+      --image-repo ghcr.io/kagent-dev/substrate --image-tag "$SUBSTRATE_BRANCH" \
+      deploy ate-system --sandbox-classes=gvisor); then
     ate_installed=1
     break
   fi
@@ -110,10 +119,7 @@ for attempt in 1 2 3; do
 done
 [[ "$ate_installed" == "1" ]] || fail "Agent Substrate install failed after 3 attempts"
 
-log "resolving and pushing the ateom-gvisor worker image via ko"
-# run-tool.sh runs Agent Substrate's own pinned `ko` build, rather than relying on a system-installed one.
-ATEOM_IMAGE="$(cd "$SUBSTRATE_DIR" && KO_DOCKER_REPO="$REGISTRY" ./hack/run-tool.sh ko build ./cmd/ateom-gvisor)"
-[[ "$ATEOM_IMAGE" == "$REGISTRY"/* ]] || fail "ko build didn't print a resolved image reference (got: $ATEOM_IMAGE)"
+ATEOM_IMAGE="ghcr.io/kagent-dev/substrate/ateworker-gvisor:$SUBSTRATE_BRANCH"
 log "  using ateomImage: $ATEOM_IMAGE"
 
 build_and_push() {
